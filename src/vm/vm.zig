@@ -494,7 +494,7 @@ test "late publication after a peer goes idle reduces both children once" {
     try testPublication(.late);
 }
 
-test "a peer steals the dependency of a requeued EmptyName" {
+test "a peer processes the dependency of a requeued EmptyName" {
     try testPublication(.dependency);
 }
 
@@ -591,13 +591,13 @@ fn testPublication(scenario: enum {
 
 fn expectQueuesEmpty(vm: *const VM) !void {
     for (0..vm.vmode.m.slots.len) |index| {
-        const fetcher = vm.global_ctx.fetchers.getUser(index);
+        const fetcher = vm.global_ctx.fetcher.multi.getUser(index);
         try std.testing.expect(fetcher.fetch() == null);
     }
 }
 
 // Each worker owns its probe. Only events are shared. All actual queue
-// operations still go through the VM's per-slot fetchers.
+// operations still go through the VM's configured fetcher.
 const SearchProbe = struct {
     const Fetcher = Runtime.EquationFetcher;
     const Equation = Types.Equation;
@@ -658,7 +658,7 @@ const SearchProbe = struct {
                 while (!self.slot.sig_ch.isPending()) std.atomic.spinLoopHint();
             },
             .dependency => |dep| {
-                // The peer steals Add ahead of the lazy Check. Its next
+                // The peer takes Add ahead of the lazy Check. Its next
                 // scan starts only after Add has filled the missing name.
                 if (self.scans == 1) {
                     dep.queued.waitUncancelable(std.testing.io);

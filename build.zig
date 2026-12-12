@@ -1,6 +1,8 @@
 const std = @import("std");
 const HeapKind = @import("src/shared_runtime/memory.zig").HeapKind;
 
+const FetcherKind = enum { locked, work_stealing };
+
 pub const DebugPrintConfig = struct {
     print_compiled_instructions: bool = false,
     print_interactions: bool = false,
@@ -146,6 +148,13 @@ pub fn build(b: *std.Build) void {
 
     const heap_kind = b.option(HeapKind, "heap", "Which heap implementation to use") orelse .objpool;
     options.addOption(HeapKind, "heap", heap_kind);
+
+    const fetcher = b.option(
+        FetcherKind,
+        "fetcher",
+        "Multithreaded equation fetcher (default: work_stealing)",
+    ) orelse .work_stealing;
+    options.addOption(FetcherKind, "fetcher", fetcher);
 
     const max_empty_scans = b.option(
         usize,

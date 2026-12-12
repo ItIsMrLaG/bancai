@@ -37,123 +37,101 @@ const ThreeDequeEquationFetcher = @import("fetcher/three_deque.zig");
 const LockedEquationFetcher = @import("fetcher/locked.zig");
 const WorkStealingFetcher = @import("fetcher/work_stealing.zig");
 
-/// Owns one FIFO set per user. Multiple users share access through per-slot
-/// locks and work stealing. Stop all users before deinitializing the pool.
-pub const Pool = union(enum) {
-    single: *ThreeDequeEquationFetcher,
-    multi: *Multi,
+/// One shared set of queues. Initialize in place because the lock borrows storage.
+pub const LockedThreeDeque = struct {
+    storage: ThreeDequeEquationFetcher,
+    locked: LockedEquationFetcher,
 
-    const Multi = struct {
-        locals: []Local,
-        fetchers: []EquationFetcher,
-        stealing: WorkStealingFetcher,
-    };
+    pub fn init(self: *LockedThreeDeque, gpa: std.mem.Allocator, _: usize) !void {
+        self.initLocal(gpa);
+    }
 
-    const Local = struct {
-        storage: ThreeDequeEquationFetcher,
-        locked: LockedEquationFetcher,
-    };
+    fn initLocal(self: *LockedThreeDeque, gpa: std.mem.Allocator) void {
+        self.storage = .init(gpa);
+        self.locked = .init(self.storage.equationFetcher());
+    }
 
-    pub fn init(gpa: std.mem.Allocator, count: usize) !Pool {
-        if (count == 0) return error.InvalidSlotCount;
+    pub fn deinit(self: *LockedThreeDeque, _: std.mem.Allocator) void {
+        self.storage.deinit();
+    }
 
-        if (count == 1) {
-            const single = try gpa.create(ThreeDequeEquationFetcher);
-            single.* = .init(gpa);
-            return .{ .single = single };
-        }
+    pub fn getUser(self: *LockedThreeDeque, _: usize) EquationFetcher {
+        return self.locked.getUser();
+    }
 
-        const multi = try gpa.create(Multi);
-        errdefer gpa.destroy(multi);
+    pub fn getVmUser(self: *LockedThreeDeque) EquationFetcher {
+        return self.locked.equationFetcher();
+    }
+};
 
-        const locals = try gpa.alloc(Local, count);
+/// One locked queue set per worker. Concurrent growth needs a thread-safe allocator.
+pub const WorkStealingThreeDeque = struct {
+    locals: []LockedThreeDeque,
+    fetchers: []EquationFetcher,
+    stealing: WorkStealingFetcher,
+
+    pub fn init(self: *WorkStealingThreeDeque, gpa: std.mem.Allocator, count: usize) !void {
+        const locals = try gpa.alloc(LockedThreeDeque, count);
         errdefer gpa.free(locals);
 
         const fetchers = try gpa.alloc(EquationFetcher, count);
         errdefer gpa.free(fetchers);
 
-        // Each lock borrows its storage at its final address. Different
-        // slots can grow concurrently, so the allocator must be thread-safe.
         for (locals, fetchers) |*local, *fetcher| {
-            local.storage = .init(gpa);
-            local.locked = .init(local.storage.equationFetcher());
+            local.initLocal(gpa);
             fetcher.* = local.locked.equationFetcher();
         }
-        errdefer for (locals) |*local| local.storage.deinit();
+        errdefer for (locals) |*local| local.deinit(gpa);
 
-        multi.* = .{
+        self.* = .{
             .locals = locals,
             .fetchers = fetchers,
             .stealing = try .init(gpa, fetchers),
         };
-        return .{ .multi = multi };
     }
 
-    pub fn deinit(self: Pool, gpa: std.mem.Allocator) void {
-        switch (self) {
-            .single => |single| {
-                single.deinit();
-                gpa.destroy(single);
-            },
-            .multi => |multi| {
-                multi.stealing.deinit(gpa);
-                gpa.free(multi.fetchers);
+    pub fn deinit(self: *WorkStealingThreeDeque, gpa: std.mem.Allocator) void {
+        self.stealing.deinit(gpa);
+        gpa.free(self.fetchers);
 
-                for (multi.locals) |*local| local.storage.deinit();
+        for (self.locals) |*local| local.deinit(gpa);
 
-                gpa.free(multi.locals);
-                gpa.destroy(multi);
-            },
-        }
+        gpa.free(self.locals);
     }
 
-    pub fn getUser(self: Pool, index: usize) EquationFetcher {
-        return switch (self) {
-            .single => |single| blk: {
-                std.debug.assert(index == 0);
-                break :blk single.equationFetcher();
-            },
-            .multi => |multi| multi.stealing.getUser(index),
-        };
+    pub fn getUser(self: *WorkStealingThreeDeque, index: usize) EquationFetcher {
+        return self.stealing.getUser(index);
     }
 
-    pub fn getVmUser(self: Pool) EquationFetcher {
-        return switch (self) {
-            .single => |single| single.equationFetcher(),
-            .multi => |multi| multi.stealing.getVmUser(),
-        };
+    pub fn getVmUser(self: *WorkStealingThreeDeque) EquationFetcher {
+        return self.stealing.getVmUser();
     }
 };
 
 const Agent = Types.Agent;
 
-test "a pool needs at least one user" {
-    try std.testing.expectError(error.InvalidSlotCount, Pool.init(std.testing.allocator, 0));
-}
-
-fn testStorageAllocation(gpa: std.mem.Allocator, count: usize) !void {
-    const storage = try Pool.init(gpa, count);
+fn testStorageAllocation(gpa: std.mem.Allocator) !void {
+    var storage: WorkStealingThreeDeque = undefined;
+    try storage.init(gpa, 4);
     defer storage.deinit(gpa);
 
     var agents: [2]Agent = undefined;
     const eq = Types.Equation{ .lhs = &agents[0], .rhs = &agents[1] };
     try storage.getVmUser().push(eq);
 
-    for (0..count) |index| {
+    for (0..4) |index| {
         const user = storage.getUser(index);
         try user.pushUrgent(eq);
         try user.pushLazy(eq);
     }
 }
 
-test "fetcher storage releases partial allocations and populated queues" {
-    for ([_]usize{ 1, 4 }) |count| {
-        try std.testing.checkAllAllocationFailures(
-            std.testing.allocator,
-            testStorageAllocation,
-            .{count},
-        );
-    }
+test "work stealing releases partial allocations and populated queues" {
+    try std.testing.checkAllAllocationFailures(
+        std.testing.allocator,
+        testStorageAllocation,
+        .{},
+    );
 }
 
 test "workers grow independent local queues concurrently" {
@@ -176,7 +154,8 @@ test "workers grow independent local queues concurrently" {
     };
 
     const gpa = std.testing.allocator;
-    const storage = try Pool.init(gpa, 2);
+    var storage: WorkStealingThreeDeque = undefined;
+    try storage.init(gpa, 2);
     defer storage.deinit(gpa);
 
     var first = Writer{ .user = storage.getUser(0) };
@@ -191,7 +170,7 @@ test "workers grow independent local queues concurrently" {
 
     const agents = [_]*Agent{ &first.agent, &second.agent };
 
-    for (storage.multi.fetchers, agents) |queue, agent| {
+    for (storage.fetchers, agents) |queue, agent| {
         for (0..256) |_| {
             const eq = queue.fetch() orelse return error.MissingEquation;
             try std.testing.expectEqual(agent, eq.lhs);
