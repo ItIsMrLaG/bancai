@@ -11,7 +11,7 @@ const GlobalCtx = @import("../global_ctx.zig").GlobalCtx;
 const WorkerCtrl = @import("worker_ctrl.zig");
 const DoorBell = @import("door_bell.zig").DoorBell;
 const SigChannel = @import("signals.zig").SigChannel;
-const GatherState = @import("multi.zig").Multi.Transition.GatherState;
+const Snapshot = @import("search_policy.zig").Snapshot;
 
 pub const Slot = struct {
     ctrl: *WorkerCtrl,
@@ -78,53 +78,50 @@ pub const Slot = struct {
         _ = slot.sig_ch.putSignal(.stop_sig);
     }
 
-    pub fn scatterEval(slot: *Slot) VmError!void {
-        if (slot.thread == null) {
-            return VmError.CoreFailed;
-        }
-
-        _ = slot.sig_ch.putSignal(.eval_sig);
+    pub fn assign(slot: *Slot) VmError!void {
+        if (slot.thread == null) return VmError.CoreFailed;
+        if (!slot.sig_ch.putSignal(.search_sig)) return VmError.CoreFailed;
     }
 
-    pub fn scatterExit(slot: *Slot) VmError!void {
+    pub fn scatterExit(slot: *Slot) void {
         if (slot.thread != null) {
             _ = slot.sig_ch.putSignal(.kill_sig);
         }
     }
 
-    pub fn gatherIdle(slot: *Slot, state: *GatherState) VmError!void {
-        // Acquire the acknowledgement before reading the state. Otherwise
-        // the previous round's applicant state could satisfy this round.
+    pub fn stopped(slot: *Slot) VmError!bool {
         const pending = slot.sig_ch.isPending();
 
-        const stopped = switch (slot.ctrl.getState()) {
-            .goner, .corpse => return VmError.CoreFailed,
-            .newborn => false,
-            .busy => busy: {
-                if (@import("config").termination == .rescatter) state.any_busy = true;
-                break :busy false;
-            },
+        return switch (slot.ctrl.getState()) {
+            .goner, .corpse => VmError.CoreFailed,
+            .newborn, .searching, .busy => false,
             .applicant => !pending,
         };
-
-        if (!stopped) state.all_done = false;
     }
 
-    pub fn rescatterIfIdle(slot: *Slot) void {
-        if (slot.sig_ch.isPending()) return;
-        if (slot.ctrl.getState() != .applicant) return;
-
-        _ = slot.sig_ch.putSignal(.eval_sig);
+    pub fn exited(slot: *Slot) bool {
+        return slot.thread == null or slot.ctrl.getState() == .corpse;
     }
 
-    pub fn gatherExited(slot: *Slot, state: *GatherState) VmError!void {
-        if (slot.thread == null) return;
+    pub fn observe(slot: *Slot, index: usize, snapshot: *Snapshot) VmError!void {
+        // Read the acknowledgement first. An old applicant state cannot
+        // finish a search that the worker has not acknowledged yet.
+        const pending = slot.sig_ch.isPending();
+        const state = slot.ctrl.getState();
 
-        if (slot.ctrl.getState() != .corpse) state.all_done = false;
+        if (state == .goner or state == .corpse) return VmError.CoreFailed;
+        if (pending) return snapshot.searching.set(index);
+
+        switch (state) {
+            .applicant => snapshot.applicants.set(index),
+            .searching => snapshot.searching.set(index),
+            .busy => snapshot.busy.set(index),
+            else => unreachable,
+        }
     }
 };
 
-test "a round needs both acknowledgement and the new idle state" {
+test "an unacknowledged assignment counts as searching but cannot hide failure" {
     var bell = DoorBell.init(std.testing.io);
     var channel = SigChannel.init();
     var ctrl = WorkerCtrl.init(&channel, &bell);
@@ -133,22 +130,25 @@ test "a round needs both acknowledgement and the new idle state" {
     slot.sig_ch = &channel;
 
     ctrl.putState(.applicant);
-    try std.testing.expect(channel.putSignal(.eval_sig));
-    try std.testing.expect(ctrl.receiveSig() == .eval_sig);
+    try std.testing.expect(channel.putSignal(.search_sig));
+    try std.testing.expect(ctrl.receiveSig() == .search_sig);
 
-    // The previous round's idle state is still visible before the ack.
-    var state: GatherState = .{};
-    try slot.gatherIdle(&state);
-    try std.testing.expect(!state.all_done);
+    var snapshot: Snapshot = .{};
+    try slot.observe(3, &snapshot);
+    try std.testing.expect(snapshot.searching.isSet(3));
+    try std.testing.expectEqual(0, snapshot.applicants.count());
 
-    ctrl.putState(.busy);
+    ctrl.putState(.searching);
     ctrl.ackSig();
-    state = .{};
-    try slot.gatherIdle(&state);
-    try std.testing.expect(!state.all_done);
-
+    ctrl.putState(.busy);
     ctrl.putState(.applicant);
-    state = .{};
-    try slot.gatherIdle(&state);
-    try std.testing.expect(state.all_done);
+    snapshot = .{};
+    try slot.observe(3, &snapshot);
+    try std.testing.expect(snapshot.applicants.isSet(3));
+
+    try std.testing.expect(channel.putSignal(.search_sig));
+    ctrl.putState(.goner);
+    try std.testing.expectError(error.CoreFailed, slot.observe(3, &snapshot));
+    ctrl.putState(.corpse);
+    try std.testing.expectError(error.CoreFailed, slot.observe(3, &snapshot));
 }

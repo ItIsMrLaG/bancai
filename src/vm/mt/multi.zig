@@ -5,13 +5,12 @@ const Runtime = @import("shared_runtime");
 
 const Core = @import("../core.zig");
 const VmError = @import("../core_types.zig").Error;
-const rescatter = @import("config").termination == .rescatter;
+const SearchPolicy = @import("search_policy.zig");
 const Config = @import("../config.zig").Config;
 const GlobalCtx = @import("../global_ctx.zig").GlobalCtx;
 
 const MainCtrl = @import("main_ctrl.zig");
 const DoorBell = @import("door_bell.zig").DoorBell;
-const Ring = @import("door_bell.zig").Ring;
 const Slot = @import("slot.zig").Slot;
 
 const log = std.log.scoped(.vm);
@@ -30,6 +29,7 @@ pub const Multi = struct {
     bell: *DoorBell,
 
     state: VmState,
+    policy: SearchPolicy = .{},
 
     slots: []Slot,
 
@@ -165,75 +165,35 @@ pub const Multi = struct {
         self.state = state;
     }
 
-    pub const Transition = struct {
-        const ScatterFn = *const fn (*Slot) VmError!void;
-
-        pub const GatherState = struct {
-            all_done: bool = true,
-            any_busy: bool = false,
-        };
-
-        const GatherFn = *const fn (*Slot, *GatherState) VmError!void;
-
-        from_state: VmState,
-        to_state: VmState,
-        scatter: ScatterFn,
-        gather: GatherFn,
-
-        const eval_transition: Transition = .{
-            .from_state = .vm_eval,
-            .to_state = .vm_stop,
-            .scatter = Slot.scatterEval,
-            .gather = Slot.gatherIdle,
-        };
-
-        const stop_transition: Transition = .{
-            .from_state = .vm_stop,
-            .to_state = .vm_stop,
-            .scatter = Slot.scatterStop,
-            .gather = Slot.gatherIdle,
-        };
-
-        const exit_transition: Transition = .{
-            .from_state = .vm_exit,
-            .to_state = .vm_exit,
-            .scatter = Slot.scatterExit,
-            .gather = Slot.gatherExited,
-        };
-    };
-
-    fn run(self: *Multi, comptime transition: Transition) VmError!?Ring {
-        const heard = self.bell.listen();
-
-        var state: Transition.GatherState = .{};
-
+    fn transit(self: *Multi, comptime state: VmState) VmError!void {
         for (self.slots) |*slot| {
-            try transition.gather(slot, &state);
-        }
-
-        if (state.all_done) return null;
-
-        if (rescatter and transition.from_state == .vm_eval) {
-            if (state.any_busy) {
-                for (self.slots) |*slot| slot.rescatterIfIdle();
+            switch (state) {
+                .vm_stop => try slot.scatterStop(),
+                .vm_exit => slot.scatterExit(),
+                else => unreachable,
             }
         }
 
-        return heard;
-    }
+        self.setVmState(state);
 
-    fn transit(self: *Multi, comptime transition: Transition) VmError!void {
-        for (self.slots) |*slot| {
-            try transition.scatter(slot);
-        }
+        while (true) {
+            const heard = self.bell.listen();
+            var all_done = true;
 
-        self.setVmState(transition.from_state);
+            for (self.slots) |*slot| {
+                const done = switch (state) {
+                    .vm_stop => try slot.stopped(),
+                    .vm_exit => slot.exited(),
+                    else => unreachable,
+                };
 
-        while (try self.run(transition)) |heard| {
+                if (!done) all_done = false;
+            }
+
+            if (all_done) return;
+
             self.bell.sleep(heard);
         }
-
-        self.setVmState(transition.to_state);
     }
 
     pub fn start(self: *Multi) !void {
@@ -241,96 +201,76 @@ pub const Multi = struct {
 
         errdefer self.exit();
         try self.spawnCoreThreads();
-
-        try self.transit(Transition.stop_transition);
+        try self.transit(.vm_stop);
     }
 
-    pub fn eval(self: *Multi) !void {
-        try self.transit(Transition.eval_transition);
+    fn assign(self: *Multi, selected: SearchPolicy.CoreSet) VmError!void {
+        var it = selected.iterator(.{});
+
+        while (it.next()) |index| {
+            try self.slots[index].assign();
+        }
+    }
+
+    fn observe(self: *Multi) VmError!SearchPolicy.Snapshot {
+        var snapshot: SearchPolicy.Snapshot = .{};
+
+        for (self.slots, 0..) |*slot, index| {
+            try slot.observe(index, &snapshot);
+        }
+
+        return snapshot;
+    }
+
+    pub fn eval(self: *Multi) VmError!void {
+        self.setVmState(.vm_eval);
+        var applicants = SearchPolicy.CoreSet.empty;
+        applicants.setRangeValue(.{ .start = 0, .end = self.slots.len }, true);
+        try self.assign(self.policy.start(applicants));
+
+        while (true) {
+            const heard = self.bell.listen();
+            const snapshot = try self.observe();
+
+            switch (self.policy.decide(snapshot)) {
+                .wait => self.bell.sleep(heard),
+                .search => |selected| try self.assign(selected),
+                .finish => break,
+            }
+        }
+
+        self.setVmState(.vm_stop);
     }
 
     pub fn exit(self: *Multi) void {
-        self.transit(Transition.exit_transition) catch unreachable;
-
+        self.transit(.vm_exit) catch unreachable;
         self.killCoreThreadsUnsafe();
     }
 };
 
-fn waitForIdle(slot: *Slot, bell: *DoorBell) !void {
-    while (true) {
-        const heard = bell.listen();
-        var state: Multi.Transition.GatherState = .{};
-        try slot.gatherIdle(&state);
+test "a searching slot cannot mask a later failure" {
+    const WorkerCtrl = @import("worker_ctrl.zig");
+    const SigChannel = @import("signals.zig").SigChannel;
+    var bell = DoorBell.init(std.testing.io);
+    var channels = [_]SigChannel{ .init(), .init() };
+    var workers: [2]WorkerCtrl = undefined;
+    var slots: [2]Slot = undefined;
 
-        if (state.all_done) return;
-
-        bell.sleep(heard);
-    }
-}
-
-test "rescatter wakes an idle worker before the producer finishes" {
-    if (!rescatter) return error.SkipZigTest;
-
-    const gpa = std.testing.allocator;
-    var runtime = try Runtime.init(gpa, gpa, .{
-        .path = "test.in",
-        .contents = "",
-        .tokens = &.{},
-    });
-    defer runtime.deinit();
-
-    var ctx = try GlobalCtx.init(&runtime, .{ .cores_num = 2, .heap_size = 64 });
-    defer ctx.deinit(gpa);
-
-    var multi = try Multi.init(2, gpa, &runtime, ctx, runtime.io);
-    defer multi.deinit(ctx, gpa);
-
-    // The test thread holds A in slot zero while the peer runs Core.eval.
-    const producer = &multi.slots[0];
-    const peer = &multi.slots[1];
-    const core = &producer.core;
-    const fetcher = core.local_ctx.equation_fetcher;
-    var agents: [2]Runtime.Types.Agent = undefined;
-    try fetcher.push(.{ .lhs = &agents[0], .rhs = &agents[1] });
-    producer.ctrl.putState(.busy);
-    try std.testing.expect(fetcher.fetch().equation.lhs == &agents[0]);
-
-    peer.thread = try std.Thread.spawn(.{}, Core.eval, .{&peer.core});
-    defer multi.exit();
-
-    try peer.scatterEval();
-    try waitForIdle(peer, multi.bell);
-    try std.testing.expect(peer.ctrl.getState() == .applicant);
-
-    // A stop scan must never issue another eval signal.
-    try std.testing.expect(try multi.run(Multi.Transition.stop_transition) != null);
-    try std.testing.expect(!peer.sig_ch.isPending());
-
-    var outputs: [2]*Runtime.Types.Name = undefined;
-
-    for (&outputs, 0..) |*out, i| {
-        out.* = try core.createEmptyName();
-        const add = try core.createAgent(Core.Builtin.BuiltinNameMap.get("Add").?);
-        add.ports[0] = .{ .name = out.* };
-        add.ports[1] = .{ .agent = try core.createNumberAgent(.{ .integer = 1 }) };
-        const n = try core.createNumberAgent(.{ .integer = @intCast(i) });
-        try fetcher.push(.{ .lhs = add, .rhs = n });
+    for (&slots, &workers, &channels) |*slot, *ctrl, *channel| {
+        ctrl.* = WorkerCtrl.init(channel, &bell);
+        slot.ctrl = ctrl;
+        slot.sig_ch = channel;
+        slot.thread = null;
     }
 
-    try std.testing.expect(try multi.run(Multi.Transition.eval_transition) != null);
-    try waitForIdle(peer, multi.bell);
-
-    for (outputs, 0..) |out, i| {
-        const value = out.load() orelse return error.MissingChild;
-        const expected: i32 = @intCast(i + 1);
-        try std.testing.expectEqual(expected, value.agent.ports[0].special.integer);
-        core.local_ctx.freeOneAgent(value.agent);
-        core.local_ctx.freeOneName(out);
-    }
-
-    try std.testing.expect(producer.ctrl.getState() == .busy);
-    fetcher.completeEquation();
-    try std.testing.expect(fetcher.fetch() == .done);
-    producer.ctrl.putState(.applicant);
-    try std.testing.expect(try multi.run(Multi.Transition.eval_transition) == null);
+    var multi: Multi = .{
+        .main_ctrl = undefined,
+        .bell = &bell,
+        .slots = &slots,
+        .state = .vm_eval,
+    };
+    workers[0].putState(.searching);
+    workers[1].putState(.goner);
+    try std.testing.expectError(error.CoreFailed, multi.observe());
+    try std.testing.expectError(error.CoreFailed, slots[0].assign());
 }

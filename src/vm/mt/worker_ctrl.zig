@@ -53,17 +53,23 @@ pub inline fn getStatePriv(self: *Self) State {
 pub const State = enum(u8) {
     newborn,
     applicant,
+    searching,
     busy,
     goner,
     corpse,
 
     pub inline fn applicantState(self: State) State {
-        std.debug.assert(self == .newborn or self == .applicant or self == .busy);
+        std.debug.assert(self != .goner and self != .corpse);
         return .applicant;
     }
 
+    pub inline fn busyState(self: State) State {
+        std.debug.assert(self == .searching);
+        return .busy;
+    }
+
     pub inline fn gonerState(self: State) State {
-        std.debug.assert(self == .applicant or self == .busy);
+        std.debug.assert(self == .applicant or self == .searching or self == .busy);
         return .goner;
     }
 
@@ -78,17 +84,27 @@ pub const State = enum(u8) {
     ) ?State {
         return switch (sig) {
             .kill_sig => switch (self) {
-                .applicant, .busy => .goner,
+                .applicant, .searching, .busy => .goner,
                 else => null,
             },
-            .eval_sig => switch (self) {
-                .applicant, .busy => .busy,
+            .search_sig => switch (self) {
+                .applicant => .searching,
                 else => null,
             },
             .stop_sig => switch (self) {
-                .busy => .applicant,
+                .searching, .busy => .applicant,
                 else => null,
             },
         };
     }
 };
+
+test "only an applicant accepts a search and active workers can stop or exit" {
+    try std.testing.expect(State.applicant.sigNextState(.search_sig) == .searching);
+
+    for ([_]State{ .searching, .busy }) |state| {
+        try std.testing.expect(state.sigNextState(.search_sig) == null);
+        try std.testing.expect(state.sigNextState(.stop_sig) == .applicant);
+        try std.testing.expect(state.sigNextState(.kill_sig) == .goner);
+    }
+}

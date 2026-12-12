@@ -410,6 +410,7 @@ pub fn runProgram(self: *Self, program: AST.Program) !void {
 test {
     _ = @import("mt/signals.zig");
     _ = @import("mt/multi.zig");
+    _ = @import("mt/search_policy.zig");
 }
 
 test "EmptyName requeues the equation and workers finish successive rounds" {
@@ -460,15 +461,14 @@ test "EmptyName requeues the equation and workers finish successive rounds" {
 
         // Drive the first attempt before signalling workers so the name
         // is guaranteed to be empty exactly once.
-        try Interaction.evalEquation(core, fetcher.fetch().equation);
-        fetcher.completeEquation();
+        try Interaction.evalEquation(core, fetcher.fetch().?);
         try std.testing.expect(out.load() == null);
 
         const number = try core.createNumberAgent(.{ .integer = 1 });
         try std.testing.expect(name.swap(.{ .agent = number }) == null);
         try vm.vmode.m.eval();
 
-        try std.testing.expect(fetcher.fetch() == .done);
+        try std.testing.expect(fetcher.fetch() == null);
         try std.testing.expect(out.load().?.agent == number);
         core.local_ctx.freeOneName(out);
         core.local_ctx.freeOneAgent(number);
@@ -481,16 +481,23 @@ test "EmptyName requeues the equation and workers finish successive rounds" {
 }
 
 test "failed root publication returns the allocator error and joins all workers" {
-    try testFailedPublication(.root);
+    try testPublication(.root_failure);
 }
 
 test "failed publication during reduction aborts the round and joins all workers" {
-    try testFailedPublication(.urgent);
+    try testPublication(.urgent_failure);
 }
 
-fn testFailedPublication(failure: enum { root, urgent }) !void {
+test "late publication after a peer goes idle reduces both children once" {
+    try testPublication(.late);
+}
+
+fn testPublication(scenario: enum { root_failure, urgent_failure, late }) !void {
     const gpa = std.testing.allocator;
-    const source = "Add(Eraser(), 2) ~ 1;";
+    const source: [:0]const u8 = if (scenario == .late)
+        "(Add(b, 1), Add(c, 2)) ~ (1, 2);"
+    else
+        "Add(Eraser(), 2) ~ 1;";
     const tokens = try AST.Lexer.tokenize(gpa, source);
     defer gpa.free(tokens);
 
@@ -509,30 +516,172 @@ fn testFailedPublication(failure: enum { root, urgent }) !void {
     var profiler = Profiler.init(&runtime, null, null);
     defer profiler.deinit();
 
-    var vm = try VM.init(&runtime, .{ .cores_num = 4, .heap_size = 64 }, &profiler);
+    var vm = try VM.init(&runtime, .{ .cores_num = 2, .heap_size = 64 }, &profiler);
     defer vm.deinit();
 
-    // The first queue allocation publishes the root. The next one
-    // publishes Add's result to the urgent queue from a worker.
-    const expected = switch (failure) {
-        .root => error.OutOfMemory,
-        .urgent => error.CoreFailed,
-    };
-    failing.fail_index = failing.alloc_index + @intFromBool(failure == .urgent);
-    try std.testing.expectError(expected, vm.runProgram(program));
-    try std.testing.expect(failing.has_induced_failure);
+    var ready: std.Io.Event = .unset;
+    var producer: SearchProbe = undefined;
+    var peer: SearchProbe = undefined;
+    producer.install(&vm.vmode.m.slots[0], .{ .producer = &ready });
+
+    switch (scenario) {
+        .late => {
+            peer.install(&vm.vmode.m.slots[1], .{ .peer = &ready });
+            try vm.runProgram(program);
+            try std.testing.expectEqual(3, producer.taken + peer.taken);
+
+            for ([_][]const u8{ "b", "c" }, [_]i32{ 2, 4 }) |key, expected| {
+                const name = runtime.associated_names.get(key).?.?;
+                const value = name.load() orelse return error.MissingChild;
+                const actual = value.agent.ports[0].special.integer;
+                try std.testing.expectEqual(expected, actual);
+            }
+        },
+        .root_failure => {
+            failing.fail_index = failing.alloc_index;
+            try std.testing.expectError(error.OutOfMemory, vm.runProgram(program));
+        },
+        .urgent_failure => {
+            // Hold a peer in searching until CoreFailed triggers shutdown.
+            peer.install(&vm.vmode.m.slots[1], .{ .wait_for_kill = &ready });
+            failing.fail_index = failing.alloc_index + 1;
+            try std.testing.expectError(error.CoreFailed, vm.runProgram(program));
+            try std.testing.expectEqual(1, peer.scans);
+        },
+    }
+
+    try std.testing.expectEqual(scenario != .late, failing.has_induced_failure);
     try std.testing.expect(!vm.vmode.m.anyCoreThreadSpawned());
 
     for (vm.vmode.m.slots) |slot| {
         try std.testing.expect(slot.ctrl.getState() == .corpse);
     }
 
-    // Only pending retains a reservation for the failed reduction.
-    const result = vm.global_ctx.equation_fetcher.fetch();
+    try std.testing.expect(vm.global_ctx.equation_fetcher.fetch() == null);
+}
 
-    if (BuildConfig.termination == .pending and failure == .urgent) {
-        try std.testing.expect(result == .retry);
-    } else {
-        try std.testing.expect(result == .done);
+// Each worker owns its probe. Only the event is shared. All actual queue
+// operations still go through the VM's locked fetcher.
+const SearchProbe = struct {
+    const Fetcher = Runtime.EquationFetcher;
+    const Equation = Types.Equation;
+    const Error = std.mem.Allocator.Error;
+
+    inner: Fetcher,
+    scans: usize = 0,
+    taken: usize = 0,
+    mode: Mode,
+    slot: *Slot,
+
+    const Mode = union(enum) {
+        delay_success,
+        producer: *std.Io.Event,
+        peer: *std.Io.Event,
+        wait_for_kill: *std.Io.Event,
+    };
+
+    fn install(self: *SearchProbe, slot: *Slot, mode: Mode) void {
+        self.* = .{
+            .inner = slot.core.local_ctx.equation_fetcher,
+            .slot = slot,
+            .mode = mode,
+        };
+        slot.core.local_ctx.equation_fetcher = .{
+            .ptr = self,
+            .vtable = &.{
+                .fetch = fetch,
+                .push = push,
+                .pushUrgent = pushUrgent,
+                .pushLazy = unused,
+            },
+        };
+    }
+
+    fn fetch(ctx: *anyopaque) ?Equation {
+        const self: *SearchProbe = @ptrCast(@alignCast(ctx));
+        self.scans += 1;
+
+        switch (self.mode) {
+            .delay_success => {
+                if (self.scans % BuildConfig.max_empty_scans != 0) return null;
+            },
+            .peer => |ready| {
+                // A second assignment proves the first search went idle.
+                if (self.scans > BuildConfig.max_empty_scans) ready.set(std.testing.io);
+            },
+            .wait_for_kill => |ready| {
+                ready.set(std.testing.io);
+
+                while (!self.slot.sig_ch.isPending()) std.atomic.spinLoopHint();
+            },
+            .producer => {},
+        }
+
+        const eq = self.inner.fetch() orelse return null;
+        self.taken += 1;
+        return eq;
+    }
+
+    fn push(ctx: *anyopaque, eq: Equation) Error!void {
+        const self: *SearchProbe = @ptrCast(@alignCast(ctx));
+        self.mode.producer.waitUncancelable(std.testing.io);
+        try self.inner.push(eq);
+    }
+
+    fn pushUrgent(ctx: *anyopaque, eq: Equation) Error!void {
+        const self: *SearchProbe = @ptrCast(@alignCast(ctx));
+        self.mode.producer.waitUncancelable(std.testing.io);
+        try self.inner.pushUrgent(eq);
+    }
+
+    fn unused(_: *anyopaque, _: Equation) Error!void {
+        unreachable;
+    }
+};
+
+test "success on the last scan resets the budget without another assignment" {
+    const gpa = std.testing.allocator;
+    var runtime = try Runtime.init(gpa, gpa, .{
+        .path = "test.in",
+        .contents = "",
+        .tokens = &.{},
+    });
+    defer runtime.deinit();
+
+    var profiler = Profiler.init(&runtime, null, null);
+    defer profiler.deinit();
+    var vm = try VM.init(&runtime, .{ .cores_num = 2, .heap_size = 64 }, &profiler);
+    defer vm.deinit();
+
+    const multi = &vm.vmode.m;
+    const slot = &multi.slots[0];
+    var probe: SearchProbe = undefined;
+    probe.install(slot, .delay_success);
+
+    try multi.start();
+    defer multi.exit();
+
+    const eraser_id = Builtin.BuiltinNameMap.get("Eraser").?;
+
+    for (0..2) |_| {
+        const eraser = try vm.main_core.createAgent(eraser_id);
+        const number = try vm.main_core.createNumberAgent(.{ .integer = 1 });
+        try vm.global_ctx.pushEquationNormalized(.{ .lhs = eraser, .rhs = number });
+    }
+
+    // No coordinator is running to send additional assignments.
+    for ([_]usize{ 3, 4 }) |budgets| {
+        try slot.assign();
+
+        while (true) {
+            const heard = multi.bell.listen();
+
+            if (try slot.stopped()) break;
+
+            multi.bell.sleep(heard);
+        }
+
+        try std.testing.expectEqual(2, probe.taken);
+        try std.testing.expectEqual(budgets * BuildConfig.max_empty_scans, probe.scans);
     }
 }

@@ -7,6 +7,7 @@ const std = @import("std");
 pub const Builtin = @import("builtin.zig");
 pub const Interaction = @import("interactions.zig");
 pub const Importer = @import("importer.zig");
+const max_empty_scans = @import("config").max_empty_scans;
 const Profiler = @import("profiler");
 
 const Runtime = @import("shared_runtime");
@@ -90,12 +91,8 @@ pub const LocalCtx = struct {
         self.name_heap.freeOne(elem);
     }
 
-    pub inline fn fetchEquation(self: LocalCtx) EquationFetcher.FetchResult {
+    pub inline fn fetchEquation(self: LocalCtx) ?Equation {
         return self.equation_fetcher.fetch();
-    }
-
-    pub inline fn completeEquation(self: LocalCtx) void {
-        self.equation_fetcher.completeEquation();
     }
 
     pub inline fn pushEquation(self: *LocalCtx, eq: EquationUnnormalized) !void {
@@ -211,18 +208,9 @@ pub fn execInstructions(
     }
 }
 
-inline fn evalFetchedEquation(c: *Core, eq: Equation) !void {
-    try Interaction.evalEquation(c, eq);
-    c.local_ctx.completeEquation();
-}
-
 inline fn evalUntilDone(c: *Core) !void {
-    while (true) {
-        switch (c.local_ctx.fetchEquation()) {
-            .equation => |eq| try c.evalFetchedEquation(eq),
-            .retry => std.atomic.spinLoopHint(),
-            .done => return,
-        }
+    while (c.local_ctx.fetchEquation()) |eq| {
+        try Interaction.evalEquation(c, eq);
     }
 }
 
@@ -238,12 +226,16 @@ inline fn evalAsWorker(c: *Core) !void {
         ctrl.putState(new_state);
     }
 
+    var empty_scans: usize = 0;
+
     live: while (true) {
         var cur_state = ctrl.getStatePriv();
 
         if (cur_state != .goner) {
             if (ctrl.receiveSig()) |sig| {
                 cur_state = cur_state.sigNextState(sig) orelse cur_state;
+
+                if (cur_state == .searching) empty_scans = 0;
 
                 // Must precede ackSig: the VM relies on it.
                 ctrl.putState(cur_state);
@@ -252,15 +244,29 @@ inline fn evalAsWorker(c: *Core) !void {
         }
 
         switch (cur_state) {
-            .busy => switch (c.local_ctx.fetchEquation()) {
-                .equation => |eq| c.evalFetchedEquation(eq) catch |err| {
+            .searching, .busy => {
+                const eq = c.local_ctx.fetchEquation() orelse {
+                    empty_scans += 1;
+
+                    if (empty_scans >= max_empty_scans) {
+                        ctrl.putState(cur_state.applicantState());
+                    }
+
+                    continue :live;
+                };
+                empty_scans = 0;
+
+                if (cur_state == .searching) {
+                    cur_state = cur_state.busyState();
+                    ctrl.putState(cur_state);
+                }
+
+                Interaction.evalEquation(c, eq) catch |err| {
                     // The test runner treats even expected error logs as failures.
                     const report = if (@import("builtin").is_test) log.warn else log.err;
                     report("core-{}: {s}", .{ c.id.worker, @errorName(err) });
                     ctrl.putState(cur_state.gonerState());
-                },
-                .retry => std.atomic.spinLoopHint(),
-                .done => ctrl.putState(cur_state.applicantState()),
+                };
             },
             .applicant => {
                 std.atomic.spinLoopHint();

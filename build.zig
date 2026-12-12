@@ -1,8 +1,6 @@
 const std = @import("std");
 const HeapKind = @import("src/shared_runtime/memory.zig").HeapKind;
 
-const TerminationStrategy = enum { pending, rescatter };
-
 pub const DebugPrintConfig = struct {
     print_compiled_instructions: bool = false,
     print_interactions: bool = false,
@@ -149,12 +147,18 @@ pub fn build(b: *std.Build) void {
     const heap_kind = b.option(HeapKind, "heap", "Which heap implementation to use") orelse .objpool;
     options.addOption(HeapKind, "heap", heap_kind);
 
-    const termination = b.option(
-        TerminationStrategy,
-        "termination",
-        "Round termination strategy (default: pending)",
-    ) orelse .pending;
-    options.addOption(TerminationStrategy, "termination", termination);
+    const max_empty_scans = b.option(
+        usize,
+        "max-empty-scans",
+        "Consecutive empty scans before a worker goes idle (default: 3)",
+    ) orelse 3;
+
+    if (max_empty_scans == 0) {
+        std.log.err("-Dmax-empty-scans must be greater than zero", .{});
+        b.invalid_user_input = true;
+    }
+
+    options.addOption(usize, "max_empty_scans", max_empty_scans);
 
     const check_name_arrivals = b.option(bool, "check-name-arrivals", "Assert that every name is visited at most twice") orelse (optimize == .debug);
     options.addOption(bool, "check_name_arrivals", check_name_arrivals);
