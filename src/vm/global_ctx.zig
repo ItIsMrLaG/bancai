@@ -25,8 +25,8 @@ pub const GlobalCtx = struct {
     /// The VM core gets the heaps and fetcher directly, so only one such ctx may exist.
     vm_local_taken: bool = false,
 
-    const FetcherType = EquationFetcher.ThreeDequeEquationFetcher;
-    const LockedFetcherType = EquationFetcher.LockedEquationFetcher;
+    const FetcherType = Runtime.ThreeDequeEquationFetcher;
+    const LockedFetcherType = Runtime.LockedEquationFetcher;
 
     fn HeapType(comptime T: type) type {
         switch (BuildConfig.heap) {
