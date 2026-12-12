@@ -53,41 +53,6 @@ flowchart TD
 - `Multi` владеет массивом слотов. Каждый `Slot` содержит `Core` с его `LocalCtx`
   и управляет потоком, который выполняет редукции.
 
-[GlobalCtx]
-    VM --> M[Multi]
-    G --> F[FetcherStorage]
-    F --> P[WorkStealingFetcher]
-    F --> ST[ThreeDequeEquationFetcher]
-    P --> W["Worker × N"]
-    P --> D["Deque × N"]
-    P --> Q[SharedQueues]
-    P --> T[WorkTracker]
-    W --> S[Selector]
-    M --> A["Slot × N"]
-    A --> C[Core]
-    C --> L[LocalCtx]
-    L -. EquationFetcher .-> W
-    W -. Owner и Stealer .-> D
-```
-
-Сплошные стрелки обозначают владение, пунктирные — заимствование. У `FetcherStorage`
-активна одна из двух ветвей. На схеме показаны ядра воркеров, главное ядро принадлежит VM.
-
-- `FetcherStorage` — Выбор реализации при создании, выдача представлений, публикация
-  корня, освобождение. Владелец — `GlobalCtx` внутри VM.
-- `WorkStealingFetcher` — `getUser(index)` для слотов и `inject(eq)` для VM. Владелец —
-  Параллельная ветвь `FetcherStorage`.
-- `Worker[i]` — Один поток работает с ним через `EquationFetcher`. Владелец —
-  `WorkStealingFetcher`.
-- `Selector` — Индексы кандидатов и локальное состояние стратегии. Владелец — Каждый
-  `Worker` владеет своим экземпляром.
-- `Deque[i]` — Один `Owner` и разделяемые представления `Stealer`. Владелец —
-  `WorkStealingFetcher`.
-- `SharedQueues`, `WorkTracker` — Внутренние операции публикации, поиска и учёта. Владелец
-  — `WorkStealingFetcher`.
-- `Slot[i]`, его `Core` и `LocalCtx` — Управление потоком и исполнение редукций. Владелец
-  — `Multi` через массив слотов.
-
 [GlobalCtx](src/vm/global_ctx.zig) передаётся по значению. Конкретный fetcher размещаем по
 стабильному адресу до создания слотов. Массивы воркеров и деков после выдачи представлений
 не перемещаем. Копии контекста заимствуют ресурсы. Освобождает их только VM через свой
