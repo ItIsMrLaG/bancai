@@ -130,20 +130,21 @@ pub fn LockedHeap(comptime T: type) type {
 pub fn BasicHeap(comptime T: type) type {
     return struct {
         const Self = @This();
-        pub const Optional = union(enum) {
-            free: void,
-            item: T,
+        // Allocation scans may run while a worker modifies an occupied item.
+        const Slot = struct {
+            free: bool = true,
+            item: T = undefined,
         };
 
-        items: []Optional,
+        items: []Slot,
         free_idx: usize,
         capacity: usize,
         free_count: usize,
         peak: if (Config.debug_printing.print_memory_usage) usize else void,
 
         pub fn init(gpa: std.mem.Allocator, capacity: usize) !Self {
-            const items = try gpa.alloc(Optional, capacity);
-            @memset(items, .free);
+            const items = try gpa.alloc(Slot, capacity);
+            @memset(items, .{});
             return .{
                 .items = items,
                 .capacity = capacity,
@@ -173,7 +174,7 @@ pub fn BasicHeap(comptime T: type) type {
 
             if (self.findFree()) |idx| {
                 self.free_idx = idx;
-                self.items[idx] = .{ .item = undefined };
+                self.items[idx].free = false;
                 self.free_count -= 1;
                 if (Config.debug_printing.print_memory_usage) {
                     const used = self.capacity - self.free_count;
@@ -188,10 +189,10 @@ pub fn BasicHeap(comptime T: type) type {
 
         fn findFree(self: *Self) ?usize {
             for (self.free_idx..self.capacity) |idx|
-                if (self.items[idx] == .free) return idx;
+                if (self.items[idx].free) return idx;
 
             for (0..self.free_idx) |idx|
-                if (self.items[idx] == .free) return idx;
+                if (self.items[idx].free) return idx;
 
             return null;
         }
@@ -199,14 +200,14 @@ pub fn BasicHeap(comptime T: type) type {
         fn freeOne(ctx: *anyopaque, elem: *T) void {
             const self: *Self = @ptrCast(@alignCast(ctx));
 
-            const real_elem: *Optional = @fieldParentPtr("item", elem);
+            const slot: *Slot = @fieldParentPtr("item", elem);
 
-            if (Config.debug_printing.print_frees and real_elem.* == .free) {
+            if (Config.debug_printing.print_frees and slot.free) {
                 std.debug.print("Double-free\n", .{});
                 return;
             }
 
-            real_elem.* = .free;
+            slot.free = true;
             self.free_count += 1;
         }
 
@@ -236,13 +237,8 @@ pub fn BasicHeap(comptime T: type) type {
 
             @memset(&agent_structure_list, 0);
 
-            for (self.items) |maybe_item| {
-                switch (maybe_item) {
-                    .item => |agent| {
-                        agent_structure_list[agent.id] += 1;
-                    },
-                    .free => {},
-                }
+            for (self.items) |*slot| {
+                if (!slot.free) agent_structure_list[slot.item.id] += 1;
             }
 
             var id_idx: u32 = 0;

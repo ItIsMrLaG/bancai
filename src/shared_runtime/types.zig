@@ -223,7 +223,7 @@ pub const Equation = struct {
 test "resolve" {
     const gpa = std.testing.allocator;
 
-    var basic_name_heap: memory.BasicHeap(Name) = try .init(gpa, 20);
+    var basic_name_heap: memory.BasicHeap(Name) = try .init(gpa, 2);
     defer basic_name_heap.deinit(gpa);
 
     var basic_agent_heap: memory.BasicHeap(Agent) = try .init(gpa, 20);
@@ -231,7 +231,6 @@ test "resolve" {
 
     var name_heap = basic_name_heap.heap();
     var agent_heap = basic_agent_heap.heap();
-    const Optional = memory.BasicHeap(Name).Optional;
 
     const a = try name_heap.allocOne();
     const b = try name_heap.allocOne();
@@ -245,10 +244,11 @@ test "resolve" {
 
     const resolved = (Value{ .name = a }).resolve(name_heap);
     try std.testing.expectEqual(agent, resolved.agent);
-    try std.testing.expectEqual(.free, @as(*Optional, @fieldParentPtr("item", a)).*);
-    try std.testing.expectEqual(.free, @as(*Optional, @fieldParentPtr("item", b)).*);
 
+    // Resolving the chain must release both slots in this two-name heap.
     const c = try name_heap.allocOne();
+    const d = try name_heap.allocOne();
+    try std.testing.expect(c != d);
     c.* = .empty;
     try std.testing.expectEqual(c, (Value{ .name = c }).resolve(name_heap).name);
     try std.testing.expect(c.unwind() == null);
