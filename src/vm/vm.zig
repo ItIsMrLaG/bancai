@@ -590,7 +590,8 @@ fn testPublication(scenario: enum {
 }
 
 fn expectQueuesEmpty(vm: *const VM) !void {
-    for (vm.global_ctx.fetcher_storage.multi.fetchers) |fetcher| {
+    for (0..vm.vmode.m.slots.len) |index| {
+        const fetcher = vm.global_ctx.fetchers.getUser(index);
         try std.testing.expect(fetcher.fetch() == null);
     }
 }
