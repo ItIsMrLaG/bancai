@@ -35,12 +35,13 @@ pub const Slot = struct {
     pub fn init(
         self: *Slot,
         raw_id: u32,
+        index: usize,
         runtime: *Runtime,
         bell: *DoorBell,
         gpa: std.mem.Allocator,
         global_ctx: GlobalCtx,
     ) !void {
-        const ctx = global_ctx.createLocal(gpa);
+        const ctx = global_ctx.createLocal(index);
         errdefer global_ctx.destroyLocal(ctx, gpa);
 
         const ctrl = try gpa.create(WorkerCtrl);

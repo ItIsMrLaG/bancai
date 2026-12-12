@@ -17,16 +17,88 @@ const Link = @import("link.zig");
 pub const GlobalCtx = struct {
     agent_heap: Memory.Heap(Agent),
     name_heap: Memory.Heap(Name),
-    equation_fetcher: EquationFetcher,
+    fetcher_storage: FetcherStorage,
 
-    /// Heaps and fetcher are shared between cores - multithread needs locked ones.
+    /// Multithreaded cores share locked heaps.
     locked: bool,
 
     /// The VM core gets the heaps and fetcher directly, so only one such ctx may exist.
     vm_local_taken: bool = false,
 
-    const FetcherType = Runtime.ThreeDequeEquationFetcher;
-    const LockedFetcherType = Runtime.LockedEquationFetcher;
+    // Only the VM deinitializes the storage. Copies of GlobalCtx borrow it.
+    const FetcherStorage = union(enum) {
+        single: *Runtime.ThreeDequeEquationFetcher,
+        multi: *Multi,
+
+        const Multi = struct {
+            locals: []Local,
+            fetchers: []EquationFetcher,
+            pool: Runtime.WorkStealingFetcher,
+        };
+
+        const Local = struct {
+            storage: Runtime.ThreeDequeEquationFetcher,
+            locked: Runtime.LockedEquationFetcher,
+        };
+
+        fn init(gpa: std.mem.Allocator, count: usize) !FetcherStorage {
+            if (count == 1) {
+                const single = try gpa.create(Runtime.ThreeDequeEquationFetcher);
+                single.* = .init(gpa);
+                return .{ .single = single };
+            }
+
+            const multi = try gpa.create(Multi);
+            errdefer gpa.destroy(multi);
+
+            const locals = try gpa.alloc(Local, count);
+            errdefer gpa.free(locals);
+
+            const fetchers = try gpa.alloc(EquationFetcher, count);
+            errdefer gpa.free(fetchers);
+
+            // Each lock borrows its storage at its final address. Different
+            // slots can grow concurrently, so the allocator must be thread-safe.
+            for (locals, fetchers) |*local, *fetcher| {
+                local.storage = .init(gpa);
+                local.locked = .init(local.storage.equationFetcher());
+                fetcher.* = local.locked.equationFetcher();
+            }
+            errdefer for (locals) |*local| local.storage.deinit();
+
+            multi.* = .{
+                .locals = locals,
+                .fetchers = fetchers,
+                .pool = try .init(gpa, fetchers),
+            };
+            return .{ .multi = multi };
+        }
+
+        fn deinit(self: FetcherStorage, gpa: std.mem.Allocator) void {
+            switch (self) {
+                .single => |single| {
+                    single.deinit();
+                    gpa.destroy(single);
+                },
+                .multi => |multi| {
+                    multi.pool.deinit(gpa);
+                    gpa.free(multi.fetchers);
+
+                    for (multi.locals) |*local| local.storage.deinit();
+
+                    gpa.free(multi.locals);
+                    gpa.destroy(multi);
+                },
+            }
+        }
+
+        fn getVmUser(self: FetcherStorage) EquationFetcher {
+            return switch (self) {
+                .single => |single| single.equationFetcher(),
+                .multi => |multi| multi.pool.getVmUser(),
+            };
+        }
+    };
 
     fn HeapType(comptime T: type) type {
         switch (BuildConfig.heap) {
@@ -83,40 +155,6 @@ pub const GlobalCtx = struct {
         gpa.destroy(basic_heap);
     }
 
-    fn equationFetcherInit(locked: bool, gpa: std.mem.Allocator) !EquationFetcher {
-        const three_deque_equation_fetcher = try gpa.create(FetcherType);
-        errdefer gpa.destroy(three_deque_equation_fetcher);
-
-        three_deque_equation_fetcher.* = .init(gpa);
-        errdefer three_deque_equation_fetcher.deinit();
-
-        if (!locked) {
-            return three_deque_equation_fetcher.equationFetcher();
-        }
-
-        const locked_fetcher = try gpa.create(LockedFetcherType);
-        locked_fetcher.* = LockedFetcherType.init(three_deque_equation_fetcher.equationFetcher());
-
-        return locked_fetcher.equationFetcher();
-    }
-
-    fn equationFetcherDeinit(
-        equation_fetcher: EquationFetcher,
-        locked: bool,
-        gpa: std.mem.Allocator,
-    ) void {
-        var inner = equation_fetcher;
-        if (locked) {
-            const locked_fetcher: *LockedFetcherType = @ptrCast(@alignCast(equation_fetcher.ptr));
-            inner = locked_fetcher.inner;
-            gpa.destroy(locked_fetcher);
-        }
-
-        const three_deque_equation_fetcher: *FetcherType = @ptrCast(@alignCast(inner.ptr));
-        three_deque_equation_fetcher.deinit();
-        gpa.destroy(three_deque_equation_fetcher);
-    }
-
     fn getHeapUser(comptime T: type, heap: Memory.Heap(T), locked: bool) Memory.Heap(T) {
         if (!locked) {
             return heap;
@@ -124,15 +162,6 @@ pub const GlobalCtx = struct {
 
         const locked_heap: *LockedHeapType(T) = @ptrCast(@alignCast(heap.ptr));
         return locked_heap.getUser();
-    }
-
-    fn getFetcherUser(fetcher: EquationFetcher, locked: bool) EquationFetcher {
-        if (!locked) {
-            return fetcher;
-        }
-
-        const locked_fetcher: *LockedFetcherType = @ptrCast(@alignCast(fetcher.ptr));
-        return locked_fetcher.getUser();
     }
 
     pub fn init(runtime: *Runtime, config: Config) !GlobalCtx {
@@ -144,29 +173,25 @@ pub const GlobalCtx = struct {
         const name_heap = try heapInit(Name, config.heap_size, locked, runtime.gpa);
         errdefer heapDeinit(Name, name_heap, locked, runtime.gpa);
 
-        const equation_fetcher = try equationFetcherInit(locked, runtime.gpa);
-        errdefer equationFetcherDeinit(equation_fetcher, locked, runtime.gpa);
-
         return .{
             .agent_heap = agent_heap,
             .name_heap = name_heap,
-            .equation_fetcher = equation_fetcher,
+            .fetcher_storage = try FetcherStorage.init(runtime.gpa, config.cores_num),
             .locked = locked,
         };
     }
 
     pub fn deinit(self: *GlobalCtx, gpa: std.mem.Allocator) void {
-        equationFetcherDeinit(self.equation_fetcher, self.locked, gpa);
+        self.fetcher_storage.deinit(gpa);
         heapDeinit(Name, self.name_heap, self.locked, gpa);
         heapDeinit(Agent, self.agent_heap, self.locked, gpa);
     }
 
-    pub fn createLocal(self: GlobalCtx, gpa: std.mem.Allocator) Core.LocalCtx {
-        _ = gpa;
+    pub fn createLocal(self: GlobalCtx, index: usize) Core.LocalCtx {
         return .{
             .agent_heap = getHeapUser(Agent, self.agent_heap, self.locked),
             .name_heap = getHeapUser(Name, self.name_heap, self.locked),
-            .equation_fetcher = getFetcherUser(self.equation_fetcher, self.locked),
+            .equation_fetcher = self.fetcher_storage.multi.pool.getUser(index),
         };
     }
 
@@ -179,7 +204,7 @@ pub const GlobalCtx = struct {
         return .{
             .agent_heap = self.agent_heap,
             .name_heap = self.name_heap,
-            .equation_fetcher = self.equation_fetcher,
+            .equation_fetcher = self.fetcher_storage.getVmUser(),
         };
     }
 
@@ -197,14 +222,86 @@ pub const GlobalCtx = struct {
     }
 
     pub fn pushEquation(self: GlobalCtx, eq: EquationUnnormalized) !void {
-        try Link.pushEquation(self.name_heap, self.equation_fetcher, eq);
+        try Link.pushEquation(self.name_heap, self.fetcher_storage.getVmUser(), eq);
     }
 
     pub fn pushEquationNormalized(self: GlobalCtx, eq: Types.Equation) !void {
-        try self.equation_fetcher.push(eq);
+        try self.fetcher_storage.getVmUser().push(eq);
     }
 
     pub fn pushUrgentEquation(self: GlobalCtx, eq: EquationUnnormalized) !void {
-        try Link.pushUrgentEquation(self.name_heap, self.equation_fetcher, eq);
+        try Link.pushUrgentEquation(self.name_heap, self.fetcher_storage.getVmUser(), eq);
     }
 };
+
+fn testStorageAllocation(gpa: std.mem.Allocator, count: usize) !void {
+    const storage = try GlobalCtx.FetcherStorage.init(gpa, count);
+    defer storage.deinit(gpa);
+
+    var agents: [2]Agent = undefined;
+    const eq = Types.Equation{ .lhs = &agents[0], .rhs = &agents[1] };
+    try storage.getVmUser().push(eq);
+
+    if (storage == .multi) {
+        for (0..count) |index| {
+            const user = storage.multi.pool.getUser(index);
+            try user.pushUrgent(eq);
+            try user.pushLazy(eq);
+        }
+    }
+}
+
+test "fetcher storage releases partial allocations and populated queues" {
+    for ([_]usize{ 1, 4 }) |count| {
+        try std.testing.checkAllAllocationFailures(
+            std.testing.allocator,
+            testStorageAllocation,
+            .{count},
+        );
+    }
+}
+
+test "workers grow independent local queues concurrently" {
+    const Writer = struct {
+        user: EquationFetcher,
+        agent: Agent = undefined,
+        result: std.mem.Allocator.Error!void = {},
+
+        fn run(self: *@This(), start: *std.Io.Event) void {
+            start.waitUncancelable(std.testing.io);
+            const eq = Types.Equation{ .lhs = &self.agent, .rhs = &self.agent };
+
+            for (0..256) |_| {
+                self.user.push(eq) catch |err| {
+                    self.result = err;
+                    return;
+                };
+            }
+        }
+    };
+
+    const gpa = std.testing.allocator;
+    const storage = try GlobalCtx.FetcherStorage.init(gpa, 2);
+    defer storage.deinit(gpa);
+
+    var first = Writer{ .user = storage.multi.pool.getUser(0) };
+    var second = Writer{ .user = storage.multi.pool.getUser(1) };
+    var start: std.Io.Event = .unset;
+    const thread = try std.Thread.spawn(.{}, Writer.run, .{ &second, &start });
+    start.set(std.testing.io);
+    first.run(&start);
+    thread.join();
+    try first.result;
+    try second.result;
+
+    const agents = [_]*Agent{ &first.agent, &second.agent };
+
+    for (storage.multi.fetchers, agents) |queue, agent| {
+        for (0..256) |_| {
+            const eq = queue.fetch() orelse return error.MissingEquation;
+            try std.testing.expectEqual(agent, eq.lhs);
+        }
+
+        try std.testing.expect(queue.fetch() == null);
+    }
+}

@@ -413,13 +413,15 @@ test {
     _ = @import("mt/search_policy.zig");
 }
 
+const check_rule =
+    \\Check(x, out) >< Go()
+    \\| x == 1 => out ~ x
+    \\| otherwise => out ~ x;
+;
+
 test "EmptyName requeues the equation and workers finish successive rounds" {
     const gpa = std.testing.allocator;
-    const source =
-        \\Check(x, out) >< Go()
-        \\| x == 1 => out ~ x
-        \\| otherwise => out ~ x;
-    ;
+    const source = check_rule;
     const tokens = try AST.Lexer.tokenize(gpa, source);
     defer gpa.free(tokens);
 
@@ -448,7 +450,7 @@ test "EmptyName requeues the equation and workers finish successive rounds" {
     defer vm.stopCores();
 
     const core = &vm.main_core;
-    const fetcher = vm.global_ctx.equation_fetcher;
+    const fetcher = core.local_ctx.equation_fetcher;
 
     for (0..3) |_| {
         const name = try core.createEmptyName();
@@ -468,7 +470,7 @@ test "EmptyName requeues the equation and workers finish successive rounds" {
         try std.testing.expect(name.swap(.{ .agent = number }) == null);
         try vm.vmode.m.eval();
 
-        try std.testing.expect(fetcher.fetch() == null);
+        try expectQueuesEmpty(&vm);
         try std.testing.expect(out.load().?.agent == number);
         core.local_ctx.freeOneName(out);
         core.local_ctx.freeOneAgent(number);
@@ -492,12 +494,22 @@ test "late publication after a peer goes idle reduces both children once" {
     try testPublication(.late);
 }
 
-fn testPublication(scenario: enum { root_failure, urgent_failure, late }) !void {
+test "a peer steals the dependency of a requeued EmptyName" {
+    try testPublication(.dependency);
+}
+
+fn testPublication(scenario: enum {
+    root_failure,
+    urgent_failure,
+    late,
+    dependency,
+}) !void {
     const gpa = std.testing.allocator;
-    const source: [:0]const u8 = if (scenario == .late)
-        "(Add(b, 1), Add(c, 2)) ~ (1, 2);"
-    else
-        "Add(Eraser(), 2) ~ 1;";
+    const source: [:0]const u8 = switch (scenario) {
+        .late => "(Add(b, 1), Add(c, 2)) ~ (1, 2);",
+        .dependency => check_rule ++ "(Check(x, result), Add(x, 1)) ~ (Go(), 1);",
+        .root_failure, .urgent_failure => "Add(Eraser(), 2) ~ 1;",
+    };
     const tokens = try AST.Lexer.tokenize(gpa, source);
     defer gpa.free(tokens);
 
@@ -506,7 +518,9 @@ fn testPublication(scenario: enum { root_failure, urgent_failure, late }) !void 
     const program = try parser.parseProgram();
 
     var failing = std.testing.FailingAllocator.init(gpa, .{});
-    var runtime = try Runtime.init(failing.allocator(), gpa, .{
+    const fail = scenario == .root_failure or scenario == .urgent_failure;
+    const runtime_gpa = if (fail) failing.allocator() else gpa;
+    var runtime = try Runtime.init(runtime_gpa, gpa, .{
         .path = "test.in",
         .contents = source,
         .tokens = tokens,
@@ -522,11 +536,13 @@ fn testPublication(scenario: enum { root_failure, urgent_failure, late }) !void 
     var ready: std.Io.Event = .unset;
     var producer: SearchProbe = undefined;
     var peer: SearchProbe = undefined;
-    producer.install(&vm.vmode.m.slots[0], .{ .producer = &ready });
+    const slots = vm.vmode.m.slots;
+    var dependency: SearchProbe.Dependency = .{};
 
     switch (scenario) {
         .late => {
-            peer.install(&vm.vmode.m.slots[1], .{ .peer = &ready });
+            producer.install(&slots[0], .{ .producer = &ready });
+            peer.install(&slots[1], .{ .peer = &ready });
             try vm.runProgram(program);
             try std.testing.expectEqual(3, producer.taken + peer.taken);
 
@@ -537,31 +553,50 @@ fn testPublication(scenario: enum { root_failure, urgent_failure, late }) !void 
                 try std.testing.expectEqual(expected, actual);
             }
         },
+        .dependency => {
+            producer.install(&slots[0], .{ .check = &dependency });
+            peer.install(&slots[1], .{ .dependency = &dependency });
+            try vm.runProgram(program);
+            try std.testing.expect(dependency.queued.isSet());
+            try std.testing.expect(dependency.resolved.isSet());
+            try std.testing.expect(peer.taken > 0);
+            try std.testing.expectEqual(4, producer.taken + peer.taken);
+            const name = runtime.associated_names.get("result").?.?;
+            const value = name.load() orelse return error.MissingResult;
+            try std.testing.expectEqual(2, value.agent.ports[0].special.integer);
+        },
         .root_failure => {
             failing.fail_index = failing.alloc_index;
             try std.testing.expectError(error.OutOfMemory, vm.runProgram(program));
         },
         .urgent_failure => {
             // Hold a peer in searching until CoreFailed triggers shutdown.
-            peer.install(&vm.vmode.m.slots[1], .{ .wait_for_kill = &ready });
+            producer.install(&slots[0], .{ .producer = &ready });
+            peer.install(&slots[1], .{ .wait_for_kill = &ready });
             failing.fail_index = failing.alloc_index + 1;
             try std.testing.expectError(error.CoreFailed, vm.runProgram(program));
             try std.testing.expectEqual(1, peer.scans);
         },
     }
 
-    try std.testing.expectEqual(scenario != .late, failing.has_induced_failure);
+    try std.testing.expectEqual(fail, failing.has_induced_failure);
     try std.testing.expect(!vm.vmode.m.anyCoreThreadSpawned());
 
     for (vm.vmode.m.slots) |slot| {
         try std.testing.expect(slot.ctrl.getState() == .corpse);
     }
 
-    try std.testing.expect(vm.global_ctx.equation_fetcher.fetch() == null);
+    try expectQueuesEmpty(&vm);
 }
 
-// Each worker owns its probe. Only the event is shared. All actual queue
-// operations still go through the VM's locked fetcher.
+fn expectQueuesEmpty(vm: *const VM) !void {
+    for (vm.global_ctx.fetcher_storage.multi.fetchers) |fetcher| {
+        try std.testing.expect(fetcher.fetch() == null);
+    }
+}
+
+// Each worker owns its probe. Only events are shared. All actual queue
+// operations still go through the VM's per-slot fetchers.
 const SearchProbe = struct {
     const Fetcher = Runtime.EquationFetcher;
     const Equation = Types.Equation;
@@ -573,7 +608,14 @@ const SearchProbe = struct {
     mode: Mode,
     slot: *Slot,
 
+    const Dependency = struct {
+        queued: std.Io.Event = .unset,
+        resolved: std.Io.Event = .unset,
+    };
+
     const Mode = union(enum) {
+        check: *Dependency,
+        dependency: *Dependency,
         delay_success,
         producer: *std.Io.Event,
         peer: *std.Io.Event,
@@ -592,7 +634,7 @@ const SearchProbe = struct {
                 .fetch = fetch,
                 .push = push,
                 .pushUrgent = pushUrgent,
-                .pushLazy = unused,
+                .pushLazy = pushLazy,
             },
         };
     }
@@ -614,7 +656,16 @@ const SearchProbe = struct {
 
                 while (!self.slot.sig_ch.isPending()) std.atomic.spinLoopHint();
             },
-            .producer => {},
+            .dependency => |dep| {
+                // The peer steals Add ahead of the lazy Check. Its next
+                // scan starts only after Add has filled the missing name.
+                if (self.scans == 1) {
+                    dep.queued.waitUncancelable(std.testing.io);
+                } else {
+                    dep.resolved.set(std.testing.io);
+                }
+            },
+            .producer, .check => {},
         }
 
         const eq = self.inner.fetch() orelse return null;
@@ -624,7 +675,11 @@ const SearchProbe = struct {
 
     fn push(ctx: *anyopaque, eq: Equation) Error!void {
         const self: *SearchProbe = @ptrCast(@alignCast(ctx));
-        self.mode.producer.waitUncancelable(std.testing.io);
+
+        if (self.mode == .producer) {
+            self.mode.producer.waitUncancelable(std.testing.io);
+        }
+
         try self.inner.push(eq);
     }
 
@@ -634,8 +689,13 @@ const SearchProbe = struct {
         try self.inner.pushUrgent(eq);
     }
 
-    fn unused(_: *anyopaque, _: Equation) Error!void {
-        unreachable;
+    fn pushLazy(ctx: *anyopaque, eq: Equation) Error!void {
+        const self: *SearchProbe = @ptrCast(@alignCast(ctx));
+        try self.inner.pushLazy(eq);
+
+        const dep = self.mode.check;
+        dep.queued.set(std.testing.io);
+        dep.resolved.waitUncancelable(std.testing.io);
     }
 };
 
@@ -654,7 +714,8 @@ test "success on the last scan resets the budget without another assignment" {
     defer vm.deinit();
 
     const multi = &vm.vmode.m;
-    const slot = &multi.slots[0];
+    // Only slot one is assigned, so it must steal the roots from slot zero.
+    const slot = &multi.slots[1];
     var probe: SearchProbe = undefined;
     probe.install(slot, .delay_success);
 
@@ -681,6 +742,7 @@ test "success on the last scan resets the budget without another assignment" {
             multi.bell.sleep(heard);
         }
 
+        try expectQueuesEmpty(&vm);
         try std.testing.expectEqual(2, probe.taken);
         try std.testing.expectEqual(budgets * BuildConfig.max_empty_scans, probe.scans);
     }
