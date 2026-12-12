@@ -33,14 +33,14 @@ pub inline fn pushLazy(self: EquationFetcher, eq: Equation) Error!void {
     return self.vtable.pushLazy(self.ptr, eq);
 }
 
-const ThreeDequeEquationFetcher = @import("fetcher/three_deque.zig");
-const LockedEquationFetcher = @import("fetcher/locked.zig");
-const WorkStealingFetcher = @import("fetcher/work_stealing.zig");
+pub const ThreeDeque = @import("fetcher/three_deque.zig");
+pub const Locked = @import("fetcher/locked.zig");
+pub const WorkStealing = @import("fetcher/work_stealing.zig");
 
 /// One shared set of queues. Initialize in place because the lock borrows storage.
 pub const LockedThreeDeque = struct {
-    storage: ThreeDequeEquationFetcher,
-    locked: LockedEquationFetcher,
+    storage: ThreeDeque,
+    locked: Locked,
 
     pub fn init(self: *LockedThreeDeque, gpa: std.mem.Allocator, _: usize) !void {
         self.initLocal(gpa);
@@ -56,7 +56,7 @@ pub const LockedThreeDeque = struct {
     }
 
     pub fn getUser(self: *LockedThreeDeque, _: usize) EquationFetcher {
-        return self.locked.getUser();
+        return self.locked.equationFetcher();
     }
 
     pub fn getVmUser(self: *LockedThreeDeque) EquationFetcher {
@@ -68,7 +68,7 @@ pub const LockedThreeDeque = struct {
 pub const WorkStealingThreeDeque = struct {
     locals: []LockedThreeDeque,
     fetchers: []EquationFetcher,
-    stealing: WorkStealingFetcher,
+    work_stealing: WorkStealing,
 
     pub fn init(self: *WorkStealingThreeDeque, gpa: std.mem.Allocator, count: usize) !void {
         const locals = try gpa.alloc(LockedThreeDeque, count);
@@ -86,12 +86,12 @@ pub const WorkStealingThreeDeque = struct {
         self.* = .{
             .locals = locals,
             .fetchers = fetchers,
-            .stealing = try .init(gpa, fetchers),
+            .work_stealing = try .init(gpa, fetchers),
         };
     }
 
     pub fn deinit(self: *WorkStealingThreeDeque, gpa: std.mem.Allocator) void {
-        self.stealing.deinit(gpa);
+        self.work_stealing.deinit(gpa);
         gpa.free(self.fetchers);
 
         for (self.locals) |*local| local.deinit(gpa);
@@ -100,11 +100,11 @@ pub const WorkStealingThreeDeque = struct {
     }
 
     pub fn getUser(self: *WorkStealingThreeDeque, index: usize) EquationFetcher {
-        return self.stealing.getUser(index);
+        return self.work_stealing.getUser(index);
     }
 
     pub fn getVmUser(self: *WorkStealingThreeDeque) EquationFetcher {
-        return self.stealing.getVmUser();
+        return self.work_stealing.getVmUser();
     }
 };
 

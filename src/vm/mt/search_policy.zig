@@ -4,23 +4,23 @@ const Config = @import("../config.zig").Config;
 
 const Self = @This();
 
-pub const CoreSet = std.StaticBitSet(Config.max_core_cnt);
+pub const SlotSet = std.StaticBitSet(Config.max_core_cnt);
 
 pub const Snapshot = struct {
-    busy: CoreSet = .empty,
-    searching: CoreSet = .empty,
-    applicants: CoreSet = .empty,
+    busy: SlotSet = .empty,
+    searching: SlotSet = .empty,
+    applicants: SlotSet = .empty,
 };
 
 pub const Decision = union(enum) {
     wait,
     finish,
-    search: CoreSet,
+    search: SlotSet,
 };
 
-assigned: CoreSet = .empty,
+assigned: SlotSet = .empty,
 
-pub fn start(self: *Self, applicants: CoreSet) CoreSet {
+pub fn start(self: *Self, applicants: SlotSet) SlotSet {
     std.debug.assert(applicants.count() != 0);
     self.assigned = takeFirst(applicants, 1);
     return self.assigned;
@@ -47,8 +47,8 @@ pub fn decide(self: *Self, snapshot: Snapshot) Decision {
     return .{ .search = self.assigned };
 }
 
-fn takeFirst(applicants: CoreSet, count: usize) CoreSet {
-    var selected = CoreSet.empty;
+fn takeFirst(applicants: SlotSet, count: usize) SlotSet {
+    var selected = SlotSet.empty;
     var it = applicants.iterator(.{});
 
     for (0..count) |_| {
@@ -58,8 +58,8 @@ fn takeFirst(applicants: CoreSet, count: usize) CoreSet {
     return selected;
 }
 
-fn slots(indices: []const usize) CoreSet {
-    var result = CoreSet.empty;
+fn slots(indices: []const usize) SlotSet {
+    var result = SlotSet.empty;
 
     for (indices) |index| result.set(index);
 
@@ -88,7 +88,7 @@ test "grow from one to four, cap at available slots and reset at saturation" {
     }
 
     try std.testing.expect(policy.decide(snapshot) == .wait);
-    try std.testing.expectEqual(CoreSet.empty, policy.assigned);
+    try std.testing.expectEqual(SlotSet.empty, policy.assigned);
     snapshot.applicants = slots(&.{ 1, 4 });
     snapshot.busy.unset(1);
     snapshot.busy.unset(4);
@@ -128,6 +128,6 @@ test "only assigned indices determine growth and a new round starts with one" {
 
     const all = slots(&.{ 0, 1, 2, 3, 4, 5 });
     try std.testing.expect(policy.decide(.{ .applicants = all }) == .finish);
-    try std.testing.expectEqual(CoreSet.empty, policy.assigned);
+    try std.testing.expectEqual(SlotSet.empty, policy.assigned);
     try std.testing.expectEqual(slots(&.{0}), policy.start(all));
 }

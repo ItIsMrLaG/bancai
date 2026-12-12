@@ -29,7 +29,7 @@ pub const Slot = struct {
 
         gpa.destroy(self.sig_ch);
         gpa.destroy(self.ctrl);
-        global_ctx.destroyLocal(self.core.local_ctx, gpa);
+        global_ctx.localDestroy(self.core.local_ctx, gpa);
     }
 
     pub fn init(
@@ -41,8 +41,8 @@ pub const Slot = struct {
         gpa: std.mem.Allocator,
         global_ctx: GlobalCtx,
     ) !void {
-        const ctx = global_ctx.createLocal(index);
-        errdefer global_ctx.destroyLocal(ctx, gpa);
+        const ctx = global_ctx.localCreate(index);
+        errdefer global_ctx.localDestroy(ctx, gpa);
 
         const ctrl = try gpa.create(WorkerCtrl);
         errdefer gpa.destroy(ctrl);

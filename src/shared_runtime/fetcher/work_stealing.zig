@@ -8,7 +8,7 @@ const RoundRobin = @import("../selection/round_robin.zig");
 const Error = std.mem.Allocator.Error;
 
 const Self = @This();
-const Selection = Selector(EquationFetcher, RoundRobin);
+const FetcherSelector = Selector(EquationFetcher, RoundRobin);
 
 fetchers: []const EquationFetcher,
 users: []User,
@@ -16,7 +16,7 @@ users: []User,
 const User = struct {
     index: usize,
     fetchers: []const EquationFetcher,
-    selector: Selection,
+    selector: FetcherSelector,
 
     const vtable: EquationFetcher.VTable = .{
         .fetch = fetch,
@@ -95,9 +95,9 @@ pub fn getVmUser(self: *Self) EquationFetcher {
 const testing = std.testing;
 
 const TestQueues = struct {
-    const ThreeDequeEquationFetcher = @import("three_deque.zig");
+    const ThreeDeque = EquationFetcher.ThreeDeque;
 
-    storage: [4]ThreeDequeEquationFetcher,
+    storage: [4]ThreeDeque,
     fetchers: [4]EquationFetcher,
 
     fn init(self: *TestQueues, gpa: std.mem.Allocator) void {
@@ -296,12 +296,12 @@ fn raceForWork(comptime count: usize) !void {
         }
     };
 
-    const LockedEquationFetcher = @import("locked.zig");
+    const Locked = EquationFetcher.Locked;
     var queues: TestQueues = undefined;
     queues.init(testing.allocator);
     defer queues.deinit();
 
-    var locked: [queues.fetchers.len]LockedEquationFetcher = undefined;
+    var locked: [queues.fetchers.len]Locked = undefined;
 
     for (&locked, &queues.fetchers) |*wrapper, *fetcher| {
         wrapper.* = .init(fetcher.*);

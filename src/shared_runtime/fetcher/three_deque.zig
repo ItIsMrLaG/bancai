@@ -7,9 +7,9 @@ const Error = std.mem.Allocator.Error;
 
 const Self = @This();
 
-equation_deque: std.Deque(Equation),
-urgent_deque: std.Deque(Equation),
-lazy_deque: std.Deque(Equation),
+normal: std.Deque(Equation),
+urgent: std.Deque(Equation),
+lazy: std.Deque(Equation),
 gpa: std.mem.Allocator,
 
 const vtable: EquationFetcher.VTable = .{
@@ -26,45 +26,45 @@ pub fn equationFetcher(self: *Self) EquationFetcher {
 fn fetch(ctx: *anyopaque) ?Equation {
     const self: *Self = @ptrCast(@alignCast(ctx));
 
-    return self.urgent_deque.popFront() orelse
-        self.equation_deque.popFront() orelse
-        self.lazy_deque.popFront();
+    return self.urgent.popFront() orelse
+        self.normal.popFront() orelse
+        self.lazy.popFront();
 }
 
 fn push(ctx: *anyopaque, eq: Equation) Error!void {
     const self: *Self = @ptrCast(@alignCast(ctx));
 
-    try self.equation_deque.pushBack(self.gpa, eq);
+    try self.normal.pushBack(self.gpa, eq);
 }
 
 fn pushUrgent(ctx: *anyopaque, eq: Equation) Error!void {
     const self: *Self = @ptrCast(@alignCast(ctx));
 
-    try self.urgent_deque.pushBack(self.gpa, eq);
+    try self.urgent.pushBack(self.gpa, eq);
 }
 
 fn pushLazy(ctx: *anyopaque, eq: Equation) Error!void {
     const self: *Self = @ptrCast(@alignCast(ctx));
 
-    try self.lazy_deque.pushBack(self.gpa, eq);
+    try self.lazy.pushBack(self.gpa, eq);
 }
 
 pub fn init(gpa: std.mem.Allocator) Self {
     return .{
-        .equation_deque = .empty,
-        .urgent_deque = .empty,
-        .lazy_deque = .empty,
+        .normal = .empty,
+        .urgent = .empty,
+        .lazy = .empty,
         .gpa = gpa,
     };
 }
 
 pub fn deinit(self: *Self) void {
-    self.equation_deque.deinit(self.gpa);
-    self.urgent_deque.deinit(self.gpa);
-    self.lazy_deque.deinit(self.gpa);
+    self.normal.deinit(self.gpa);
+    self.urgent.deinit(self.gpa);
+    self.lazy.deinit(self.gpa);
 }
 
-test "ThreeDequeEquationFetcher preserves priority and FIFO within each queue" {
+test "ThreeDeque preserves priority and FIFO within each queue" {
     var storage = Self.init(std.testing.allocator);
     defer storage.deinit();
 

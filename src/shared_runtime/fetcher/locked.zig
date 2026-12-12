@@ -25,10 +25,6 @@ pub fn equationFetcher(self: *Self) EquationFetcher {
     return .{ .ptr = self, .vtable = &vtable };
 }
 
-pub fn getUser(self: *Self) EquationFetcher {
-    return self.equationFetcher();
-}
-
 fn lock(self: *Self) void {
     while (!self.mutex.tryLock()) std.atomic.spinLoopHint();
 }
@@ -62,15 +58,15 @@ fn pushLazy(ctx: *anyopaque, eq: Equation) Error!void {
     try publish(ctx, eq, EquationFetcher.pushLazy);
 }
 
-const ThreeDequeEquationFetcher = @import("three_deque.zig");
+const ThreeDeque = EquationFetcher.ThreeDeque;
 
-test "LockedEquationFetcher users share all three queues" {
-    var storage = ThreeDequeEquationFetcher.init(std.testing.allocator);
+test "Locked users share all three queues" {
+    var storage = ThreeDeque.init(std.testing.allocator);
     defer storage.deinit();
 
     var locked = Self.init(storage.equationFetcher());
     const producer = locked.equationFetcher();
-    const worker = locked.getUser();
+    const worker = locked.equationFetcher();
     var agents: [4]Types.Agent = undefined;
     try producer.pushLazy(.{ .lhs = &agents[2], .rhs = &agents[3] });
     try worker.push(.{ .lhs = &agents[1], .rhs = &agents[3] });
@@ -84,11 +80,11 @@ test "LockedEquationFetcher users share all three queues" {
 
 test "failed publications leave the queues accessible and empty" {
     var allocator = std.testing.FailingAllocator.init(std.testing.allocator, .{});
-    var queues = ThreeDequeEquationFetcher.init(allocator.allocator());
+    var queues = ThreeDeque.init(allocator.allocator());
     defer queues.deinit();
 
     var locked = Self.init(queues.equationFetcher());
-    const worker = locked.getUser();
+    const worker = locked.equationFetcher();
     var agents: [2]Types.Agent = undefined;
     const eq = Equation{ .lhs = &agents[0], .rhs = &agents[1] };
 

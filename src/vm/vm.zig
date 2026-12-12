@@ -123,7 +123,7 @@ pub fn init(runtime: *Runtime, cfg: Config, profiler: *Profiler) !Self {
                 mode,
                 runtime,
                 null,
-                try global_ctx.createVmLocal(),
+                try global_ctx.vmLocalCreate(),
                 profiler,
             );
         },
@@ -141,7 +141,7 @@ pub fn init(runtime: *Runtime, cfg: Config, profiler: *Profiler) !Self {
                 mode,
                 runtime,
                 Core.CoreCtrl{ .main = vmode.m.main_ctrl },
-                try global_ctx.createVmLocal(),
+                try global_ctx.vmLocalCreate(),
                 null,
             );
         },
@@ -297,7 +297,7 @@ inline fn prepareActivePair(self: *Self, ap: AST.ActivePair) !?Profiler.Interact
 
     const normalized = Link.link(self.global_ctx.name_heap, eq.lhs, eq.rhs) orelse return null;
 
-    try self.global_ctx.pushEquationNormalized(normalized);
+    try self.global_ctx.normalizedEquationPush(normalized);
 
     return .{
         .lhs = normalized.lhs.id,
@@ -314,7 +314,7 @@ inline fn execActivePairMultiCores(self: *Self) !void {
     std.debug.assert(!self.cfg.warmup);
     if (self.cfg.warmup) {
         try self.main_core.eval();
-        self.global_ctx.balanceEquations();
+        self.global_ctx.equationsBalance();
         return;
     }
 
@@ -459,7 +459,7 @@ test "EmptyName requeues the equation and workers finish successive rounds" {
         lhs.ports[0] = .{ .name = name };
         lhs.ports[1] = .{ .name = out };
         const rhs = try core.createAgent(rhs_id);
-        try vm.global_ctx.pushEquationNormalized(.{ .lhs = lhs, .rhs = rhs });
+        try vm.global_ctx.normalizedEquationPush(.{ .lhs = lhs, .rhs = rhs });
 
         // Drive the first attempt before signalling workers so the name
         // is guaranteed to be empty exactly once.
@@ -728,7 +728,7 @@ test "success on the last scan resets the budget without another assignment" {
     for (0..2) |_| {
         const eraser = try vm.main_core.createAgent(eraser_id);
         const number = try vm.main_core.createNumberAgent(.{ .integer = 1 });
-        try vm.global_ctx.pushEquationNormalized(.{ .lhs = eraser, .rhs = number });
+        try vm.global_ctx.normalizedEquationPush(.{ .lhs = eraser, .rhs = number });
     }
 
     // No coordinator is running to send additional assignments.

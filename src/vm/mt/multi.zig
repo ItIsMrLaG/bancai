@@ -204,7 +204,7 @@ pub const Multi = struct {
         try self.transit(.vm_stop);
     }
 
-    fn assign(self: *Multi, selected: SearchPolicy.CoreSet) VmError!void {
+    fn assign(self: *Multi, selected: SearchPolicy.SlotSet) VmError!void {
         var it = selected.iterator(.{});
 
         while (it.next()) |index| {
@@ -224,7 +224,7 @@ pub const Multi = struct {
 
     pub fn eval(self: *Multi) VmError!void {
         self.setVmState(.vm_eval);
-        var applicants = SearchPolicy.CoreSet.empty;
+        var applicants = SearchPolicy.SlotSet.empty;
         applicants.setRangeValue(.{ .start = 0, .end = self.slots.len }, true);
         try self.assign(self.policy.start(applicants));
 
