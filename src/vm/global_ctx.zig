@@ -18,7 +18,7 @@ pub const GlobalCtx = struct {
     agent_heap: Memory.Heap(Agent),
     name_heap: Memory.Heap(Name),
     fetcher: union(enum) {
-        single: *Runtime.ThreeDequeEquationFetcher,
+        single: *SingleFetcher,
         multi: *MultiFetcher,
     },
 
@@ -28,6 +28,7 @@ pub const GlobalCtx = struct {
     /// The VM core gets the heaps and fetcher directly, so only one such ctx may exist.
     vm_local_taken: bool = false,
 
+    const SingleFetcher = Runtime.ThreeDequeEquationFetcher;
     const MultiFetcher = switch (BuildConfig.fetcher) {
         .locked => EquationFetcher.LockedThreeDeque,
         .work_stealing => EquationFetcher.WorkStealingThreeDeque,
