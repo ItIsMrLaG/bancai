@@ -204,5 +204,6 @@ test {
     _ = .{
         Memory,
         Types,
+        @import("selection/selector.zig"),
     };
 }
