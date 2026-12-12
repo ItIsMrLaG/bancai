@@ -9,6 +9,7 @@ pub const Memory = @import("memory.zig");
 pub const EquationFetcher = @import("equation_fetcher.zig");
 pub const ThreeDequeEquationFetcher = @import("fetcher/three_deque.zig");
 pub const LockedEquationFetcher = @import("fetcher/locked.zig");
+pub const WorkStealingFetcher = @import("fetcher/work_stealing.zig");
 
 const Instruction = @import("compilation").Instruction;
 const VM = @import("vm");
@@ -208,6 +209,7 @@ test {
         Types,
         ThreeDequeEquationFetcher,
         LockedEquationFetcher,
+        WorkStealingFetcher,
         @import("selection/selector.zig"),
     };
 }
