@@ -68,6 +68,8 @@ flowchart TD
 потоков и heap. Для позиционных стратегий достаточно размера множества. Возвращая индекс,
 селектор не получает доступа к объектам и не зависит от их типа или размещения.
 
+> 1. почему используется тип ?usize а не какой-то дженерик
+
 ```zig
 pub fn Selector(comptime Strategy: type) type {
     return struct {
@@ -158,6 +160,8 @@ pub const VTable = struct {
 При ошибке редукции ядро переходит в `.goner` без вызова `complete()`. Раунд прерывается.
 Поэтому безусловный `defer complete()` здесь неверен.
 
+> что такое complete()
+
 В однопоточном `ThreeDequeEquationFetcher` пустые очереди дают `.done`, а `complete()`
 ничего не делает. Порядок FIFO сохраняется. Если оставляем `LockedEquationFetcher` для
 сравнения в многопоточном режиме, ему нужен тот же учёт завершения. Простая блокировка
@@ -182,6 +186,7 @@ pub fn WorkStealingFetcher(comptime Deque: type, comptime Strategy: type) type {
         pub fn getUser(self: *Self, index: usize) EquationFetcher;
         pub fn inject(self: *Self, eq: Equation) !void;
 
+        // возможно это должно быть не work, а user, если его возвращает getUser
         const Worker = struct {
             pool: *Self,
             index: usize,
