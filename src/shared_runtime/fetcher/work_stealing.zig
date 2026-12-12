@@ -1,10 +1,8 @@
-//! Each worker owns its search cursor and shares its locked queues with peers.
+//! Each worker has its own search cursor over a borrowed slice of fetchers.
 const std = @import("std");
 const Types = @import("../types.zig");
 const Equation = Types.Equation;
 const EquationFetcher = @import("../equation_fetcher.zig");
-const ThreeDequeEquationFetcher = @import("three_deque.zig");
-const LockedEquationFetcher = @import("locked.zig");
 const Selector = @import("../selection/selector.zig").Selector;
 const RoundRobin = @import("../selection/round_robin.zig");
 const Error = std.mem.Allocator.Error;
@@ -12,15 +10,8 @@ const Error = std.mem.Allocator.Error;
 const Self = @This();
 const Selection = Selector(EquationFetcher, RoundRobin);
 
-gpa: std.mem.Allocator,
-locals: []Local,
-fetchers: []EquationFetcher,
+fetchers: []const EquationFetcher,
 users: []User,
-
-const Local = struct {
-    storage: ThreeDequeEquationFetcher,
-    locked: LockedEquationFetcher,
-};
 
 const User = struct {
     index: usize,
@@ -68,55 +59,27 @@ const User = struct {
     }
 };
 
-/// The caller owns the pool. Concurrent growth of different slots requires
-/// a thread-safe allocator.
-pub fn init(gpa: std.mem.Allocator, count: usize) !*Self {
-    if (count == 0) return error.InvalidSlotCount;
+/// Keep the slice and its backing fetchers valid until deinit. The caller
+/// must provide thread-safe fetchers when workers run concurrently.
+pub fn init(gpa: std.mem.Allocator, fetchers: []const EquationFetcher) !Self {
+    if (fetchers.len == 0) return error.InvalidSlotCount;
 
-    const self = try gpa.create(Self);
-    errdefer gpa.destroy(self);
+    const users = try gpa.alloc(User, fetchers.len);
 
-    const locals = try gpa.alloc(Local, count);
-    errdefer gpa.free(locals);
-
-    const fetchers = try gpa.alloc(EquationFetcher, count);
-    errdefer gpa.free(fetchers);
-
-    const users = try gpa.alloc(User, count);
-    errdefer gpa.free(users);
-
-    // Link only final addresses. Peers must fetch directly from the locked
-    // storage so a miss cannot start another user's search.
-    for (locals, 0..) |*local, index| {
-        local.storage = .init(gpa);
-        local.locked = .init(local.storage.equationFetcher());
-        fetchers[index] = local.locked.equationFetcher();
-        users[index] = .{
+    for (users, 0..) |*user, index| {
+        user.* = .{
             .index = index,
             .fetchers = fetchers,
             .selector = .init(.{ .start = index + 1 }),
         };
     }
 
-    self.* = .{
-        .gpa = gpa,
-        .locals = locals,
-        .fetchers = fetchers,
-        .users = users,
-    };
-    return self;
+    return .{ .fetchers = fetchers, .users = users };
 }
 
-/// Stop all users before releasing the pool and its queues.
-pub fn deinit(self: *Self) void {
-    const gpa = self.gpa;
-
-    for (self.locals) |*local| local.storage.deinit();
-
+/// Stop all workers first. The caller retains ownership of the fetchers.
+pub fn deinit(self: *Self, gpa: std.mem.Allocator) void {
     gpa.free(self.users);
-    gpa.free(self.fetchers);
-    gpa.free(self.locals);
-    gpa.destroy(self);
 }
 
 /// Copies borrow the same cursor. Use one worker thread per index.
@@ -131,13 +94,35 @@ pub fn getVmUser(self: *Self) EquationFetcher {
 
 const testing = std.testing;
 
+const TestQueues = struct {
+    const ThreeDequeEquationFetcher = @import("three_deque.zig");
+
+    storage: [4]ThreeDequeEquationFetcher,
+    fetchers: [4]EquationFetcher,
+
+    fn init(self: *TestQueues, gpa: std.mem.Allocator) void {
+        for (&self.storage, &self.fetchers) |*storage, *fetcher| {
+            storage.* = .init(gpa);
+            fetcher.* = storage.equationFetcher();
+        }
+    }
+
+    fn deinit(self: *TestQueues) void {
+        for (&self.storage) |*storage| storage.deinit();
+    }
+};
+
 test "a pool needs at least one slot" {
-    try testing.expectError(error.InvalidSlotCount, init(testing.allocator, 0));
+    try testing.expectError(error.InvalidSlotCount, init(testing.allocator, &.{}));
 }
 
 test "one slot never steals from itself" {
-    const pool = try init(testing.allocator, 1);
-    defer pool.deinit();
+    var queues: TestQueues = undefined;
+    queues.init(testing.allocator);
+    defer queues.deinit();
+
+    var pool = try init(testing.allocator, queues.fetchers[0..1]);
+    defer pool.deinit(testing.allocator);
 
     const user = pool.getUser(0);
     try testing.expect(user.fetch() == null);
@@ -149,9 +134,36 @@ test "one slot never steals from itself" {
     try testing.expect(user.fetch() == null);
 }
 
+test "users borrow the original slice and deinit leaves queued work intact" {
+    var queues: TestQueues = undefined;
+    queues.init(testing.allocator);
+    defer queues.deinit();
+
+    const fetchers = queues.fetchers[0..2];
+    var agents: [2]Types.Agent = undefined;
+    {
+        var pool = try init(testing.allocator, fetchers);
+        defer pool.deinit(testing.allocator);
+
+        try testing.expect(pool.fetchers.ptr == fetchers.ptr);
+
+        for (pool.users) |user| {
+            try testing.expect(user.fetchers.ptr == fetchers.ptr);
+        }
+
+        try pool.getUser(1).push(.{ .lhs = &agents[0], .rhs = &agents[1] });
+    }
+
+    try testing.expect(fetchers[1].fetch().?.lhs == &agents[0]);
+}
+
 test "local FIFO queues take priority over urgent work at a peer" {
-    const pool = try init(testing.allocator, 2);
-    defer pool.deinit();
+    var queues: TestQueues = undefined;
+    queues.init(testing.allocator);
+    defer queues.deinit();
+
+    var pool = try init(testing.allocator, queues.fetchers[0..2]);
+    defer pool.deinit(testing.allocator);
 
     const user = pool.getUser(1);
     var agents: [8]Types.Agent = undefined;
@@ -173,8 +185,12 @@ test "local FIFO queues take priority over urgent work at a peer" {
 }
 
 test "each user rotates peers after early success and wraps past its own slot" {
-    const pool = try init(testing.allocator, 4);
-    defer pool.deinit();
+    var queues: TestQueues = undefined;
+    queues.init(testing.allocator);
+    defer queues.deinit();
+
+    var pool = try init(testing.allocator, &queues.fetchers);
+    defer pool.deinit(testing.allocator);
 
     var agents: [5]Types.Agent = undefined;
 
@@ -195,8 +211,12 @@ test "each user rotates peers after early success and wraps past its own slot" {
 }
 
 test "VM only accesses slot zero and a worker can steal its publications" {
-    const pool = try init(testing.allocator, 3);
-    defer pool.deinit();
+    var queues: TestQueues = undefined;
+    queues.init(testing.allocator);
+    defer queues.deinit();
+
+    var pool = try init(testing.allocator, queues.fetchers[0..3]);
+    defer pool.deinit(testing.allocator);
 
     var agents: [3]Types.Agent = undefined;
     const vm = pool.getVmUser();
@@ -211,8 +231,12 @@ test "VM only accesses slot zero and a worker can steal its publications" {
 }
 
 fn allocateAndPublish(gpa: std.mem.Allocator) !void {
-    const pool = try init(gpa, 3);
-    defer pool.deinit();
+    var queues: TestQueues = undefined;
+    queues.init(gpa);
+    defer queues.deinit();
+
+    var pool = try init(gpa, queues.fetchers[0..3]);
+    defer pool.deinit(gpa);
 
     var agents: [2]Types.Agent = undefined;
     const eq = Equation{ .lhs = &agents[0], .rhs = &agents[1] };
@@ -225,14 +249,18 @@ fn allocateAndPublish(gpa: std.mem.Allocator) !void {
     }
 }
 
-test "allocation failures release partial pools and populated queues" {
+test "allocation failures release users and caller-owned queues" {
     try testing.checkAllAllocationFailures(testing.allocator, allocateAndPublish, .{});
 }
 
 test "failed insertion leaves existing work available to peers" {
     var allocator = testing.FailingAllocator.init(testing.allocator, .{});
-    const pool = try init(allocator.allocator(), 2);
-    defer pool.deinit();
+    var queues: TestQueues = undefined;
+    queues.init(allocator.allocator());
+    defer queues.deinit();
+
+    var pool = try init(testing.allocator, queues.fetchers[0..2]);
+    defer pool.deinit(testing.allocator);
 
     var agents: [3]Types.Agent = undefined;
     const user = pool.getUser(0);
@@ -268,9 +296,21 @@ fn raceForWork(comptime count: usize) !void {
         }
     };
 
-    var workers: [4]Worker = @splat(.{});
-    const pool = try init(testing.allocator, workers.len);
-    defer pool.deinit();
+    const LockedEquationFetcher = @import("locked.zig");
+    var queues: TestQueues = undefined;
+    queues.init(testing.allocator);
+    defer queues.deinit();
+
+    var locked: [queues.fetchers.len]LockedEquationFetcher = undefined;
+
+    for (&locked, &queues.fetchers) |*wrapper, *fetcher| {
+        wrapper.* = .init(fetcher.*);
+        fetcher.* = wrapper.equationFetcher();
+    }
+
+    var workers: [locked.len]Worker = @splat(.{});
+    var pool = try init(testing.allocator, &queues.fetchers);
+    defer pool.deinit(testing.allocator);
 
     var agents: [count]Types.Agent = undefined;
 
