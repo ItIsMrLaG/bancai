@@ -169,10 +169,9 @@ pub const Multi = struct {
 
         pub const GatherState = struct {
             all_done: bool,
-            any_busy: bool,
 
             pub fn init() GatherState {
-                return .{ .all_done = true, .any_busy = false };
+                return .{ .all_done = true };
             }
         };
 
@@ -182,21 +181,19 @@ pub const Multi = struct {
         to_state: VmState,
         scatter: ScatterFn,
         gather: GatherFn,
-        rescatter: ?ScatterFn = null,
 
         const eval_transition: Transition = .{
             .from_state = .vm_eval,
             .to_state = .vm_stop,
             .scatter = Slot.scatterEval,
-            .gather = Slot.gatherEvalDone,
-            .rescatter = Slot.rescatterIfIdle,
+            .gather = Slot.gatherIdle,
         };
 
         const stop_transition: Transition = .{
             .from_state = .vm_stop,
             .to_state = .vm_stop,
             .scatter = Slot.scatterStop,
-            .gather = Slot.gatherStopped,
+            .gather = Slot.gatherIdle,
         };
 
         const exit_transition: Transition = .{
@@ -216,14 +213,6 @@ pub const Multi = struct {
         }
 
         if (state.all_done) return null;
-
-        if (state.any_busy) {
-            if (transition.rescatter) |rescatter| {
-                for (self.slots) |*slot| {
-                    try rescatter(slot);
-                }
-            }
-        }
 
         return heard;
     }

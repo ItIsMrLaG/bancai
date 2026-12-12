@@ -2,6 +2,7 @@
 const std = @import("std");
 const Types = @import("types.zig");
 const Equation = Types.Equation;
+const WorkTracker = @import("fetcher/work_tracker.zig");
 
 const Error = std.mem.Allocator.Error;
 
@@ -50,6 +51,7 @@ pub const LockedEquationFetcher = struct {
 
     inner: EquationFetcher,
     mutex: std.atomic.Mutex = .unlocked,
+    tracker: WorkTracker = .{},
 
     const vtable: VTable = .{
         .fetch = Self.fetch,
@@ -83,37 +85,42 @@ pub const LockedEquationFetcher = struct {
         self.lock();
         defer self.mutex.unlock();
 
-        return self.inner.fetch();
+        const result = self.inner.fetch();
+
+        if (result == .done and !self.tracker.isDone()) return .retry;
+
+        return result;
+    }
+
+    fn publish(self: *Self, eq: Equation, comptime enqueue: anytype) Error!void {
+        self.tracker.reserve();
+        errdefer self.tracker.cancel();
+
+        self.lock();
+        defer self.mutex.unlock();
+
+        try enqueue(self.inner, eq);
     }
 
     fn push(ctx: *anyopaque, eq: Equation) Error!void {
         const self: *Self = @ptrCast(@alignCast(ctx));
-
-        self.lock();
-        defer self.mutex.unlock();
-
-        return self.inner.push(eq);
+        try self.publish(eq, EquationFetcher.push);
     }
 
     fn pushUrgent(ctx: *anyopaque, eq: Equation) Error!void {
         const self: *Self = @ptrCast(@alignCast(ctx));
-
-        self.lock();
-        defer self.mutex.unlock();
-
-        return self.inner.pushUrgent(eq);
+        try self.publish(eq, EquationFetcher.pushUrgent);
     }
 
     fn pushLazy(ctx: *anyopaque, eq: Equation) Error!void {
         const self: *Self = @ptrCast(@alignCast(ctx));
-
-        self.lock();
-        defer self.mutex.unlock();
-
-        return self.inner.pushLazy(eq);
+        try self.publish(eq, EquationFetcher.pushLazy);
     }
 
-    fn completeEquation(_: *anyopaque) void {}
+    fn completeEquation(ctx: *anyopaque) void {
+        const self: *Self = @ptrCast(@alignCast(ctx));
+        self.tracker.complete();
+    }
 };
 
 /// Works like a queue. Single-threaded only on its own - see
@@ -231,4 +238,77 @@ test "LockedEquationFetcher: getUser hands back a working copy of the fetcher" {
     try std.testing.expectEqual(eq.rhs, fetched.rhs);
     fetcher.completeEquation();
     try std.testing.expect(fetcher.fetch() == .done);
+}
+
+test "an idle worker retries until the active reduction publishes its children" {
+    const Peer = struct {
+        empty_result: FetchResult = undefined,
+        checked: std.Io.Event = .unset,
+        published: std.Io.Event = .unset,
+        child: FetchResult = undefined,
+
+        fn run(self: *@This(), fetcher: EquationFetcher) void {
+            self.empty_result = fetcher.fetch();
+            self.checked.set(std.testing.io);
+            self.published.waitUncancelable(std.testing.io);
+
+            self.child = fetcher.fetch();
+
+            if (self.child == .equation) fetcher.completeEquation();
+        }
+    };
+
+    var queues = ThreeDequeEquationFetcher.init(std.testing.allocator);
+    defer queues.deinit();
+
+    var locked = LockedEquationFetcher.init(queues.equationFetcher());
+    const worker = locked.getUser();
+    var agents: [6]Types.Agent = undefined;
+    try worker.push(.{ .lhs = &agents[0], .rhs = &agents[1] });
+    try std.testing.expect(worker.fetch().equation.lhs == &agents[0]);
+
+    var peer: Peer = .{};
+    {
+        const thread = try std.Thread.spawn(.{}, Peer.run, .{ &peer, locked.getUser() });
+        defer thread.join();
+        defer peer.published.set(std.testing.io);
+
+        peer.checked.waitUncancelable(std.testing.io);
+        try std.testing.expect(peer.empty_result == .retry);
+
+        try worker.push(.{ .lhs = &agents[2], .rhs = &agents[3] });
+        try worker.push(.{ .lhs = &agents[4], .rhs = &agents[5] });
+        worker.completeEquation();
+    }
+
+    try std.testing.expect(peer.child.equation.lhs == &agents[2]);
+    try std.testing.expect(worker.fetch().equation.lhs == &agents[4]);
+    try std.testing.expect(worker.fetch() == .retry);
+    worker.completeEquation();
+    try std.testing.expect(worker.fetch() == .done);
+}
+
+test "failed publications roll back only their own reservations" {
+    var allocator = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var queues = ThreeDequeEquationFetcher.init(allocator.allocator());
+    defer queues.deinit();
+
+    var locked = LockedEquationFetcher.init(queues.equationFetcher());
+    const worker = locked.getUser();
+    var agents: [2]Types.Agent = undefined;
+    const eq = Equation{ .lhs = &agents[0], .rhs = &agents[1] };
+
+    allocator.fail_index = 0;
+    try std.testing.expectError(error.OutOfMemory, worker.push(eq));
+    try std.testing.expect(worker.fetch() == .done);
+
+    allocator.fail_index = 1;
+    try worker.push(eq);
+    try std.testing.expect(worker.fetch() == .equation);
+    try std.testing.expectError(error.OutOfMemory, worker.pushUrgent(eq));
+    try std.testing.expectError(error.OutOfMemory, worker.pushLazy(eq));
+    try std.testing.expect(worker.fetch() == .retry);
+
+    worker.completeEquation();
+    try std.testing.expect(worker.fetch() == .done);
 }

@@ -410,3 +410,127 @@ pub fn runProgram(self: *Self, program: AST.Program) !void {
 test {
     _ = @import("mt/signals.zig");
 }
+
+test "EmptyName requeues the equation and workers finish successive rounds" {
+    const gpa = std.testing.allocator;
+    const source =
+        \\Check(x, out) >< Go()
+        \\| x == 1 => out ~ x
+        \\| otherwise => out ~ x;
+    ;
+    const tokens = try AST.Lexer.tokenize(gpa, source);
+    defer gpa.free(tokens);
+
+    var parser = try AST.Parser.init(tokens, gpa, gpa);
+    defer parser.deinit(gpa);
+    const program = try parser.parseProgram();
+
+    var runtime = try Runtime.init(gpa, gpa, .{
+        .path = "test.in",
+        .contents = source,
+        .tokens = tokens,
+    });
+    defer runtime.deinit();
+
+    var profiler = Profiler.init(&runtime, null, null);
+    defer profiler.deinit();
+
+    var vm = try VM.init(&runtime, .{ .cores_num = 2, .heap_size = 64 }, &profiler);
+    defer vm.deinit();
+
+    try vm.ruleStmt(program.statements[0].val.rule);
+    const lhs_id = try runtime.agent_id_map.get("Check");
+    const rhs_id = try runtime.agent_id_map.get("Go");
+
+    try vm.startCores();
+    defer vm.stopCores();
+
+    const core = &vm.main_core;
+    const fetcher = vm.global_ctx.equation_fetcher;
+
+    for (0..3) |_| {
+        const name = try core.createEmptyName();
+        const out = try core.createEmptyName();
+        const lhs = try core.createAgent(lhs_id);
+        lhs.ports[0] = .{ .name = name };
+        lhs.ports[1] = .{ .name = out };
+        const rhs = try core.createAgent(rhs_id);
+        try vm.global_ctx.pushEquationNormalized(.{ .lhs = lhs, .rhs = rhs });
+
+        // Drive the first attempt before signalling workers so the name
+        // is guaranteed to be empty exactly once.
+        try Interaction.evalEquation(core, fetcher.fetch().equation);
+        fetcher.completeEquation();
+        try std.testing.expect(out.load() == null);
+
+        const number = try core.createNumberAgent(.{ .integer = 1 });
+        try std.testing.expect(name.swap(.{ .agent = number }) == null);
+        try vm.vmode.m.eval();
+
+        try std.testing.expect(fetcher.fetch() == .done);
+        try std.testing.expect(out.load().?.agent == number);
+        core.local_ctx.freeOneName(out);
+        core.local_ctx.freeOneAgent(number);
+
+        for (vm.vmode.m.slots) |slot| {
+            try std.testing.expect(!slot.sig_ch.isPending());
+            try std.testing.expect(slot.ctrl.getState() == .applicant);
+        }
+    }
+}
+
+test "failed root publication returns the allocator error and joins all workers" {
+    try testFailedPublication(.root);
+}
+
+test "failed publication during reduction aborts the round and joins all workers" {
+    try testFailedPublication(.urgent);
+}
+
+fn testFailedPublication(failure: enum { root, urgent }) !void {
+    const gpa = std.testing.allocator;
+    const source = "Add(Eraser(), 2) ~ 1;";
+    const tokens = try AST.Lexer.tokenize(gpa, source);
+    defer gpa.free(tokens);
+
+    var parser = try AST.Parser.init(tokens, gpa, gpa);
+    defer parser.deinit(gpa);
+    const program = try parser.parseProgram();
+
+    var failing = std.testing.FailingAllocator.init(gpa, .{});
+    var runtime = try Runtime.init(failing.allocator(), gpa, .{
+        .path = "test.in",
+        .contents = source,
+        .tokens = tokens,
+    });
+    defer runtime.deinit();
+
+    var profiler = Profiler.init(&runtime, null, null);
+    defer profiler.deinit();
+
+    var vm = try VM.init(&runtime, .{ .cores_num = 4, .heap_size = 64 }, &profiler);
+    defer vm.deinit();
+
+    // The first queue allocation publishes the root. The next one
+    // publishes Add's result to the urgent queue from a worker.
+    const expected = switch (failure) {
+        .root => error.OutOfMemory,
+        .urgent => error.CoreFailed,
+    };
+    failing.fail_index = failing.alloc_index + @intFromBool(failure == .urgent);
+    try std.testing.expectError(expected, vm.runProgram(program));
+    try std.testing.expect(failing.has_induced_failure);
+    try std.testing.expect(!vm.vmode.m.anyCoreThreadSpawned());
+
+    for (vm.vmode.m.slots) |slot| {
+        try std.testing.expect(slot.ctrl.getState() == .corpse);
+    }
+
+    // Only a failed reduction leaves work outstanding after shutdown.
+    const result = vm.global_ctx.equation_fetcher.fetch();
+
+    switch (failure) {
+        .root => try std.testing.expect(result == .done),
+        .urgent => try std.testing.expect(result == .retry),
+    }
+}

@@ -92,7 +92,9 @@ pub const Slot = struct {
         }
     }
 
-    pub fn gatherStopped(slot: *Slot, state: *GatherState) VmError!void {
+    pub fn gatherIdle(slot: *Slot, state: *GatherState) VmError!void {
+        // Acquire the acknowledgement before reading the state. Otherwise
+        // the previous round's applicant state could satisfy this round.
         const pending = slot.sig_ch.isPending();
 
         const stopped = switch (slot.ctrl.getState()) {
@@ -102,29 +104,6 @@ pub const Slot = struct {
         };
 
         if (!stopped) state.all_done = false;
-    }
-
-    pub fn gatherEvalDone(slot: *Slot, state: *GatherState) VmError!void {
-        const pending = slot.sig_ch.isPending();
-
-        const done = switch (slot.ctrl.getState()) {
-            .goner, .corpse => return VmError.CoreFailed,
-            .busy => busy: {
-                state.any_busy = true;
-                break :busy false;
-            },
-            .applicant => !pending,
-            .newborn => unreachable,
-        };
-
-        if (!done) state.all_done = false;
-    }
-
-    pub fn rescatterIfIdle(slot: *Slot) VmError!void {
-        if (slot.sig_ch.isPending()) return;
-        if (slot.ctrl.getState() != .applicant) return;
-
-        _ = slot.sig_ch.putSignal(.eval_sig);
     }
 
     pub fn gatherExited(slot: *Slot, state: *GatherState) VmError!void {
