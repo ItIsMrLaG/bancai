@@ -90,8 +90,12 @@ pub const LocalCtx = struct {
         self.name_heap.freeOne(elem);
     }
 
-    pub inline fn fetchEquation(self: LocalCtx) ?Equation {
+    pub inline fn fetchEquation(self: LocalCtx) EquationFetcher.FetchResult {
         return self.equation_fetcher.fetch();
+    }
+
+    pub inline fn completeEquation(self: LocalCtx) void {
+        self.equation_fetcher.completeEquation();
     }
 
     pub inline fn pushEquation(self: *LocalCtx, eq: EquationUnnormalized) !void {
@@ -207,17 +211,18 @@ pub fn execInstructions(
     }
 }
 
-inline fn evalAsSingleThread(c: *Core) !void {
-    // NOTE:(kogora) dont use CoreCtrl at all
-    while (c.local_ctx.fetchEquation()) |eq| {
-        try Interaction.evalEquation(c, eq);
-    }
+inline fn evalFetchedEquation(c: *Core, eq: Equation) !void {
+    try Interaction.evalEquation(c, eq);
+    c.local_ctx.completeEquation();
 }
 
-inline fn evalAsMain(c: *Core) !void {
-    // TODO:(kogora) add core_ctrl usage (as MainCtrl)
-    while (c.local_ctx.fetchEquation()) |eq| {
-        try Interaction.evalEquation(c, eq);
+inline fn evalUntilDone(c: *Core) !void {
+    while (true) {
+        switch (c.local_ctx.fetchEquation()) {
+            .equation => |eq| try c.evalFetchedEquation(eq),
+            .retry => std.atomic.spinLoopHint(),
+            .done => return,
+        }
     }
 }
 
@@ -247,25 +252,13 @@ inline fn evalAsWorker(c: *Core) !void {
         }
 
         switch (cur_state) {
-            .busy => {
-                var new_state: WorkerCtrl.State = undefined;
-
-                eval: {
-                    const eq = c.local_ctx.fetchEquation() orelse {
-                        new_state = cur_state.applicantState();
-                        break :eval;
-                    };
-
-                    Interaction.evalEquation(c, eq) catch |err| {
-                        log.err("core-{}: {s}", .{ c.id.worker, @errorName(err) });
-                        new_state = cur_state.gonerState();
-                        break :eval;
-                    };
-
-                    continue :live;
-                }
-
-                ctrl.putState(new_state);
+            .busy => switch (c.local_ctx.fetchEquation()) {
+                .equation => |eq| c.evalFetchedEquation(eq) catch |err| {
+                    log.err("core-{}: {s}", .{ c.id.worker, @errorName(err) });
+                    ctrl.putState(cur_state.gonerState());
+                },
+                .retry => std.atomic.spinLoopHint(),
+                .done => ctrl.putState(cur_state.applicantState()),
             },
             .applicant => {
                 std.atomic.spinLoopHint();
@@ -281,9 +274,9 @@ inline fn evalAsWorker(c: *Core) !void {
 
 pub fn eval(c: *Core) !void {
     return switch (c.mode) {
-        .singleThread => try evalAsSingleThread(c),
+        .singleThread => try evalUntilDone(c),
         .multiThread => switch (c.id) {
-            .main => try evalAsMain(c),
+            .main => try evalUntilDone(c),
             .worker => try evalAsWorker(c),
         },
     };

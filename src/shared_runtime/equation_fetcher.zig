@@ -10,14 +10,21 @@ pub const EquationFetcher = @This();
 ptr: *anyopaque,
 vtable: *const VTable,
 
+pub const FetchResult = union(enum) {
+    equation: Equation,
+    retry,
+    done,
+};
+
 pub const VTable = struct {
-    fetch: *const fn (*anyopaque) ?Equation,
+    fetch: *const fn (*anyopaque) FetchResult,
     push: *const fn (*anyopaque, Equation) Error!void,
     pushUrgent: *const fn (*anyopaque, Equation) Error!void,
     pushLazy: *const fn (*anyopaque, Equation) Error!void,
+    completeEquation: *const fn (*anyopaque) void,
 };
 
-pub inline fn fetch(self: EquationFetcher) ?Equation {
+pub inline fn fetch(self: EquationFetcher) FetchResult {
     return self.vtable.fetch(self.ptr);
 }
 
@@ -28,8 +35,14 @@ pub inline fn push(self: EquationFetcher, eq: Equation) Error!void {
 pub inline fn pushUrgent(self: EquationFetcher, eq: Equation) Error!void {
     return self.vtable.pushUrgent(self.ptr, eq);
 }
+
 pub inline fn pushLazy(self: EquationFetcher, eq: Equation) Error!void {
     return self.vtable.pushLazy(self.ptr, eq);
+}
+
+/// Call once after a successful reduction, including a requeue via pushLazy.
+pub inline fn completeEquation(self: EquationFetcher) void {
+    self.vtable.completeEquation(self.ptr);
 }
 
 pub const LockedEquationFetcher = struct {
@@ -43,6 +56,7 @@ pub const LockedEquationFetcher = struct {
         .push = Self.push,
         .pushUrgent = Self.pushUrgent,
         .pushLazy = Self.pushLazy,
+        .completeEquation = Self.completeEquation,
     };
 
     pub fn init(inner: EquationFetcher) Self {
@@ -63,7 +77,7 @@ pub const LockedEquationFetcher = struct {
         while (!self.mutex.tryLock()) std.atomic.spinLoopHint();
     }
 
-    fn fetch(ctx: *anyopaque) ?Equation {
+    fn fetch(ctx: *anyopaque) FetchResult {
         const self: *Self = @ptrCast(@alignCast(ctx));
 
         self.lock();
@@ -98,6 +112,8 @@ pub const LockedEquationFetcher = struct {
 
         return self.inner.pushLazy(eq);
     }
+
+    fn completeEquation(_: *anyopaque) void {}
 };
 
 /// Works like a queue. Single-threaded only on its own - see
@@ -115,17 +131,24 @@ pub const ThreeDequeEquationFetcher = struct {
         .push = Self.push,
         .pushUrgent = Self.pushUrgent,
         .pushLazy = Self.pushLazy,
+        .completeEquation = Self.completeEquation,
     };
 
     pub fn equationFetcher(self: *Self) EquationFetcher {
         return .{ .ptr = self, .vtable = &vtable };
     }
 
-    pub fn fetch(ctx: *anyopaque) ?Equation {
+    pub fn fetch(ctx: *anyopaque) FetchResult {
         const self: *Self = @ptrCast(@alignCast(ctx));
 
-        return self.urgent_deque.popFront() orelse self.equation_deque.popFront() orelse self.lazy_deque.popFront();
+        const eq = self.urgent_deque.popFront() orelse
+            self.equation_deque.popFront() orelse
+            self.lazy_deque.popFront() orelse return .done;
+
+        return .{ .equation = eq };
     }
+
+    pub fn completeEquation(_: *anyopaque) void {}
 
     pub fn push(ctx: *anyopaque, eq: Equation) Error!void {
         const self: *Self = @ptrCast(@alignCast(ctx));
@@ -160,33 +183,29 @@ pub const ThreeDequeEquationFetcher = struct {
     }
 };
 
-test "LockedEquationFetcher: wraps push/pushUrgent/fetch through to the inner fetcher" {
-    const gpa = std.testing.allocator;
-
-    var three_deque = ThreeDequeEquationFetcher.init(gpa);
+test "LockedEquationFetcher preserves priority and FIFO order" {
+    var three_deque = ThreeDequeEquationFetcher.init(std.testing.allocator);
     defer three_deque.deinit();
 
     var locked = LockedEquationFetcher.init(three_deque.equationFetcher());
     const fetcher = locked.equationFetcher();
+    try std.testing.expect(fetcher.fetch() == .done);
 
-    try std.testing.expect(fetcher.fetch() == null);
+    var agents: [5]Types.Agent = undefined;
+    try fetcher.pushLazy(.{ .lhs = &agents[3], .rhs = &agents[4] });
+    try fetcher.push(.{ .lhs = &agents[1], .rhs = &agents[4] });
+    try fetcher.push(.{ .lhs = &agents[2], .rhs = &agents[4] });
+    try fetcher.pushUrgent(.{ .lhs = &agents[0], .rhs = &agents[4] });
 
-    var lagent = Types.Agent{ .id = 1, .ports = @splat(undefined) };
-    var ragent = Types.Agent{ .id = 2, .ports = @splat(undefined) };
-    const eq = Equation{ .lhs = &lagent, .rhs = &ragent };
+    for (agents[0..4]) |*agent| {
+        const result = fetcher.fetch();
+        try std.testing.expect(result == .equation);
+        try std.testing.expectEqual(agent, result.equation.lhs);
+        try std.testing.expectEqual(&agents[4], result.equation.rhs);
+        fetcher.completeEquation();
+    }
 
-    try fetcher.push(eq);
-    const fetched = fetcher.fetch() orelse return error.TestExpectedFetch;
-    try std.testing.expectEqual(eq.lhs, fetched.lhs);
-    try std.testing.expectEqual(eq.rhs, fetched.rhs);
-    try std.testing.expect(fetcher.fetch() == null);
-
-    // Urgent equations come back before normal ones.
-    try fetcher.push(eq);
-    try fetcher.pushUrgent(eq);
-    _ = fetcher.fetch() orelse return error.TestExpectedFetch;
-    _ = fetcher.fetch() orelse return error.TestExpectedFetch;
-    try std.testing.expect(fetcher.fetch() == null);
+    try std.testing.expect(fetcher.fetch() == .done);
 }
 
 test "LockedEquationFetcher: getUser hands back a working copy of the fetcher" {
@@ -198,14 +217,18 @@ test "LockedEquationFetcher: getUser hands back a working copy of the fetcher" {
     var locked = LockedEquationFetcher.init(three_deque.equationFetcher());
 
     const fetcher = locked.getUser();
-    try std.testing.expect(fetcher.fetch() == null);
+    try std.testing.expect(fetcher.fetch() == .done);
 
     var lagent = Types.Agent{ .id = 1, .ports = @splat(undefined) };
     var ragent = Types.Agent{ .id = 2, .ports = @splat(undefined) };
     const eq = Equation{ .lhs = &lagent, .rhs = &ragent };
 
     try fetcher.push(eq);
-    const fetched = fetcher.fetch() orelse return error.TestExpectedFetch;
+    const result = fetcher.fetch();
+    try std.testing.expect(result == .equation);
+    const fetched = result.equation;
     try std.testing.expectEqual(eq.lhs, fetched.lhs);
     try std.testing.expectEqual(eq.rhs, fetched.rhs);
+    fetcher.completeEquation();
+    try std.testing.expect(fetcher.fetch() == .done);
 }

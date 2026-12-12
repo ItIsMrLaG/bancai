@@ -204,6 +204,7 @@ test {
     _ = .{
         Memory,
         Types,
+        EquationFetcher,
         @import("selection/selector.zig"),
         @import("concurrent/mutex_deque.zig"),
     };
