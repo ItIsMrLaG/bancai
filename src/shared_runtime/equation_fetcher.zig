@@ -2,6 +2,7 @@
 const std = @import("std");
 const Types = @import("types.zig");
 const Equation = Types.Equation;
+const track_work = @import("config").termination == .pending;
 const WorkTracker = @import("fetcher/work_tracker.zig");
 
 const Error = std.mem.Allocator.Error;
@@ -51,7 +52,7 @@ pub const LockedEquationFetcher = struct {
 
     inner: EquationFetcher,
     mutex: std.atomic.Mutex = .unlocked,
-    tracker: WorkTracker = .{},
+    tracker: if (track_work) WorkTracker else void = if (track_work) .{} else {},
 
     const vtable: VTable = .{
         .fetch = Self.fetch,
@@ -87,14 +88,16 @@ pub const LockedEquationFetcher = struct {
 
         const result = self.inner.fetch();
 
-        if (result == .done and !self.tracker.isDone()) return .retry;
+        if (track_work) {
+            if (result == .done and !self.tracker.isDone()) return .retry;
+        }
 
         return result;
     }
 
     fn publish(self: *Self, eq: Equation, comptime enqueue: anytype) Error!void {
-        self.tracker.reserve();
-        errdefer self.tracker.cancel();
+        if (track_work) self.tracker.reserve();
+        errdefer if (track_work) self.tracker.cancel();
 
         self.lock();
         defer self.mutex.unlock();
@@ -118,8 +121,10 @@ pub const LockedEquationFetcher = struct {
     }
 
     fn completeEquation(ctx: *anyopaque) void {
-        const self: *Self = @ptrCast(@alignCast(ctx));
-        self.tracker.complete();
+        if (track_work) {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            self.tracker.complete();
+        }
     }
 };
 
@@ -240,7 +245,13 @@ test "LockedEquationFetcher: getUser hands back a working copy of the fetcher" {
     try std.testing.expect(fetcher.fetch() == .done);
 }
 
-test "an idle worker retries until the active reduction publishes its children" {
+test "rescatter has no tracker storage" {
+    if (track_work) return error.SkipZigTest;
+
+    try std.testing.expect(@sizeOf(@FieldType(LockedEquationFetcher, "tracker")) == 0);
+}
+
+test "late publication delivers both children exactly once" {
     const Peer = struct {
         empty_result: FetchResult = undefined,
         checked: std.Io.Event = .unset,
@@ -267,6 +278,7 @@ test "an idle worker retries until the active reduction publishes its children" 
     try worker.push(.{ .lhs = &agents[0], .rhs = &agents[1] });
     try std.testing.expect(worker.fetch().equation.lhs == &agents[0]);
 
+    const empty_result: FetchResult = if (track_work) .retry else .done;
     var peer: Peer = .{};
     {
         const thread = try std.Thread.spawn(.{}, Peer.run, .{ &peer, locked.getUser() });
@@ -274,7 +286,7 @@ test "an idle worker retries until the active reduction publishes its children" 
         defer peer.published.set(std.testing.io);
 
         peer.checked.waitUncancelable(std.testing.io);
-        try std.testing.expect(peer.empty_result == .retry);
+        try std.testing.expectEqual(empty_result, peer.empty_result);
 
         try worker.push(.{ .lhs = &agents[2], .rhs = &agents[3] });
         try worker.push(.{ .lhs = &agents[4], .rhs = &agents[5] });
@@ -283,12 +295,14 @@ test "an idle worker retries until the active reduction publishes its children" 
 
     try std.testing.expect(peer.child.equation.lhs == &agents[2]);
     try std.testing.expect(worker.fetch().equation.lhs == &agents[4]);
-    try std.testing.expect(worker.fetch() == .retry);
+    try std.testing.expectEqual(empty_result, worker.fetch());
     worker.completeEquation();
     try std.testing.expect(worker.fetch() == .done);
 }
 
 test "failed publications roll back only their own reservations" {
+    if (!track_work) return error.SkipZigTest;
+
     var allocator = std.testing.FailingAllocator.init(std.testing.allocator, .{});
     var queues = ThreeDequeEquationFetcher.init(allocator.allocator());
     defer queues.deinit();

@@ -99,11 +99,22 @@ pub const Slot = struct {
 
         const stopped = switch (slot.ctrl.getState()) {
             .goner, .corpse => return VmError.CoreFailed,
-            .newborn, .busy => false,
+            .newborn => false,
+            .busy => busy: {
+                if (@import("config").termination == .rescatter) state.any_busy = true;
+                break :busy false;
+            },
             .applicant => !pending,
         };
 
         if (!stopped) state.all_done = false;
+    }
+
+    pub fn rescatterIfIdle(slot: *Slot) void {
+        if (slot.sig_ch.isPending()) return;
+        if (slot.ctrl.getState() != .applicant) return;
+
+        _ = slot.sig_ch.putSignal(.eval_sig);
     }
 
     pub fn gatherExited(slot: *Slot, state: *GatherState) VmError!void {
@@ -112,3 +123,32 @@ pub const Slot = struct {
         if (slot.ctrl.getState() != .corpse) state.all_done = false;
     }
 };
+
+test "a round needs both acknowledgement and the new idle state" {
+    var bell = DoorBell.init(std.testing.io);
+    var channel = SigChannel.init();
+    var ctrl = WorkerCtrl.init(&channel, &bell);
+    var slot: Slot = undefined;
+    slot.ctrl = &ctrl;
+    slot.sig_ch = &channel;
+
+    ctrl.putState(.applicant);
+    try std.testing.expect(channel.putSignal(.eval_sig));
+    try std.testing.expect(ctrl.receiveSig() == .eval_sig);
+
+    // The previous round's idle state is still visible before the ack.
+    var state: GatherState = .{};
+    try slot.gatherIdle(&state);
+    try std.testing.expect(!state.all_done);
+
+    ctrl.putState(.busy);
+    ctrl.ackSig();
+    state = .{};
+    try slot.gatherIdle(&state);
+    try std.testing.expect(!state.all_done);
+
+    ctrl.putState(.applicant);
+    state = .{};
+    try slot.gatherIdle(&state);
+    try std.testing.expect(state.all_done);
+}

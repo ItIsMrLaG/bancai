@@ -409,6 +409,7 @@ pub fn runProgram(self: *Self, program: AST.Program) !void {
 
 test {
     _ = @import("mt/signals.zig");
+    _ = @import("mt/multi.zig");
 }
 
 test "EmptyName requeues the equation and workers finish successive rounds" {
@@ -526,11 +527,12 @@ fn testFailedPublication(failure: enum { root, urgent }) !void {
         try std.testing.expect(slot.ctrl.getState() == .corpse);
     }
 
-    // Only a failed reduction leaves work outstanding after shutdown.
+    // Only pending retains a reservation for the failed reduction.
     const result = vm.global_ctx.equation_fetcher.fetch();
 
-    switch (failure) {
-        .root => try std.testing.expect(result == .done),
-        .urgent => try std.testing.expect(result == .retry),
+    if (BuildConfig.termination == .pending and failure == .urgent) {
+        try std.testing.expect(result == .retry);
+    } else {
+        try std.testing.expect(result == .done);
     }
 }
