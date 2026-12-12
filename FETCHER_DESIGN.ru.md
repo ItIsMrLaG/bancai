@@ -23,7 +23,7 @@ flowchart TD
     G --> F[FetcherStorage]
     F --> P[WorkStealingFetcher]
     F --> ST[ThreeDequeEquationFetcher]
-    P --> W["Worker × N"]
+    P --> W["User × N"]
     P --> D["Deque × N"]
     P --> Q[SharedQueues]
     P --> T[WorkTracker]
@@ -42,10 +42,10 @@ flowchart TD
   представления, публикует корень и освобождает ресурсы.
 - Параллельная ветвь `FetcherStorage` владеет `WorkStealingFetcher`. Слоты получают
   представления через `getUser(index)`, а VM публикует работу через `inject(eq)`.
-- `WorkStealingFetcher` владеет массивом `Worker`. С каждым `Worker[i]` работает один
+- `WorkStealingFetcher` владеет массивом `User`. С каждым `User[i]` работает один
   поток через `EquationFetcher`.
-- Каждый `Worker` владеет своим `Selector`, который хранит локальное состояние
-  стратегии и выдаёт индексы кандидатов.
+- Каждый `User` владеет своим `Selector`, который хранит локальное состояние
+  стратегии и возвращает указатели на кандидатов.
 - `WorkStealingFetcher` владеет деками. У каждого `Deque[i]` один `Owner` и несколько
   пользователей общего представления `Stealer`.
 - `WorkStealingFetcher` владеет `SharedQueues` и `WorkTracker` для публикации,
@@ -54,51 +54,55 @@ flowchart TD
   и управляет потоком, который выполняет редукции.
 
 [GlobalCtx](src/vm/global_ctx.zig) передаётся по значению. Конкретный fetcher размещаем по
-стабильному адресу до создания слотов. Массивы воркеров и деков после выдачи представлений
+стабильному адресу до создания слотов. Массивы `User` и деков после выдачи представлений
 не перемещаем. Копии контекста заимствуют ресурсы. Освобождает их только VM через свой
 экземпляр `GlobalCtx`.
 
-Копирование `EquationFetcher` копирует указатель и ссылку на vtable. Оно не создаёт нового
-воркера. Для каждого индекса выдаём одно логическое право исполнения. Обращаться к одному
-`Worker` из нескольких потоков одновременно нельзя.
+Копии `EquationFetcher` ссылаются на один и тот же `User`. При создании слота
+`getUser(i)` возвращает `self.users[i].equationFetcher()`. Только поток этого слота
+может обращаться к `users[i]` во время вычисления.
 
 ## 2. Выбор одного из N объектов
 
-Выделим `Selector(Strategy)` в самостоятельный модуль без зависимостей от VM, уравнений,
-потоков и heap. Для позиционных стратегий достаточно размера множества. Возвращая индекс,
-селектор не получает доступа к объектам и не зависит от их типа или размещения.
+`Selector(T, Strategy)` выбирает объект типа `T` из переданного среза. Стратегия
+определяет порядок выбора. Позиционные стратегии могут вычислять индексы внутри
+модуля. Пользователь получает указатель на сам объект.
 
 ```zig
-pub fn Selector(comptime Strategy: type) type {
+pub fn Selector(comptime T: type, comptime Strategy: type) type {
     return struct {
         const Self = @This();
         strategy: Strategy,
 
         pub fn init(config: Strategy.Config) Self;
-        pub fn select(self: *Self, count: usize) ?usize;
-        pub fn candidates(self: *Self, count: usize) Iterator;
+        pub fn select(self: *Self, items: []const T) ?*const T;
+        pub fn candidates(self: *Self, items: []const T) Iterator;
 
         pub const Iterator = struct {
-            pub fn next(self: *Iterator) ?usize;
+            pub fn next(self: *Iterator) ?*const T;
         };
     };
 }
 ```
 
-`select(n)` берёт первого кандидата нового обхода. Для `n == 0` обе операции дают пустой
-результат. Любой выданный индекс лежит в диапазоне `0..n`. Обход конечен, его можно
-прервать после первого успеха. Стратегия должна продвигать своё состояние даже при
-досрочном выходе.
+`select(items)` возвращает первого кандидата нового обхода. Для пустого среза
+`select()` и первый вызов `next()` возвращают `null`. Обход конечен. Стратегия
+продвигает своё состояние даже при досрочном выходе.
+
+Селектор заимствует срез. Пока используются итератор или полученный указатель,
+элементы должны оставаться по своим адресам. В fetcher тип `T` — `Deque.Stealer`.
+Указатель `*const T` защищает само представление от изменения. Его метод `steal()`
+по-прежнему может извлечь элемент из связанного дека.
 
 Итератор нужен, потому что попытка воспользоваться выбранным объектом может не удаться.
 Например, другой поток успел забрать последнее уравнение. Проверку пригодности и саму
 операцию выполняет пользователь.
 
 ```zig
-var it = self.selector.candidates(self.stealers.len);
-while (it.next()) |i| {
-    if (i == self.index) continue;
-    switch (self.stealers[i].steal()) {
+var it = self.selector.candidates(self.stealers);
+while (it.next()) |peer| {
+    if (peer == &self.stealers[self.index]) continue;
+    switch (peer.steal()) {
         .item => |eq| return eq,
         .empty, .retry => continue,
     }
@@ -119,9 +123,9 @@ while (it.next()) |i| {
 
 Начать стоит с первых двух. Для допуска к `lazy` первая версия планировщика требует
 полного обхода. Если позже разрешим неполную выборку, понадобится явное решение о
-дополнительном полном проходе или изменении приоритета `lazy`. Для стратегий с метриками
-можно добавить контекст с `count()` и `score(i)`. Безопасное чтение метрик обеспечит
-пользователь.
+дополнительном полном проходе или изменении приоритета `lazy`. Стратегия с метриками
+может принимать функцию оценки `score(item: *const T)`. Пользователь обеспечивает
+безопасное чтение метрик.
 
 Курсор или генератор случайных чисел принадлежит конкретному селектору. Начальные позиции
 или seed задаём отдельно для каждого воркера, чтобы простаивающие потоки не начинали поиск
@@ -145,20 +149,30 @@ pub const VTable = struct {
     push: *const fn (*anyopaque, Equation) Error!void,
     pushUrgent: *const fn (*anyopaque, Equation) Error!void,
     pushLazy: *const fn (*anyopaque, Equation) Error!void,
-    complete: *const fn (*anyopaque) void,
+    completeEquation: *const fn (*anyopaque) void,
 };
 ```
 
 | Результат | Обязанность ядра |
 | --- | --- |
-| `.equation` | Выполнить редукцию. После успеха вызвать `complete()` ровно один раз |
+| `.equation` | После успешной редукции вызвать `completeEquation()` ровно один раз |
 | `.retry` | Остаться в `.busy`, проверить сигналы и повторить поиск после паузы |
 | `.done` | Перейти в `.applicant` до следующего сигнала |
 
-При ошибке редукции ядро переходит в `.goner` без вызова `complete()`. Раунд прерывается.
-Поэтому безусловный `defer complete()` здесь неверен.
+`completeEquation()` сообщает fetcher, что ядро закончило обработку выданного
+уравнения. Между получением уравнения и этим вызовом редукция может опубликовать
+новые пары. В параллельной реализации `User.completeEquation()` вызывает
+`pool.tracker.complete()`, списывая одну единицу работы за исходную пару.
 
-В однопоточном `ThreeDequeEquationFetcher` пустые очереди дают `.done`, а `complete()`
+```zig
+try Interaction.evalEquation(c, eq);
+c.local_ctx.completeEquation();
+```
+
+При ошибке редукции ядро переходит в `.goner` без подтверждения и раунд прерывается.
+Поэтому безусловный `defer` здесь неверен.
+
+У `ThreeDequeEquationFetcher` пустые очереди дают `.done`, а `completeEquation()`
 ничего не делает. Порядок FIFO сохраняется. Если оставляем `LockedEquationFetcher` для
 сравнения в многопоточном режиме, ему нужен тот же учёт завершения. Простая блокировка
 вокруг однопоточного `fetch()` не позволяет отличить пустую очередь от завершения всех
@@ -173,7 +187,7 @@ pub fn WorkStealingFetcher(comptime Deque: type, comptime Strategy: type) type {
 
         deques: []Deque,
         stealers: []Deque.Stealer,
-        workers: []Worker,
+        users: []User,
         shared: SharedQueues,
         tracker: WorkTracker,
 
@@ -182,26 +196,26 @@ pub fn WorkStealingFetcher(comptime Deque: type, comptime Strategy: type) type {
         pub fn getUser(self: *Self, index: usize) EquationFetcher;
         pub fn inject(self: *Self, eq: Equation) !void;
 
-        const Worker = struct {
+        const User = struct {
             pool: *Self,
             index: usize,
             local: Deque.Owner,
             stealers: []const Deque.Stealer,
-            selector: Selector(Strategy),
+            selector: Selector(Deque.Stealer, Strategy),
 
-            fn equationFetcher(self: *Worker) EquationFetcher;
-            fn fetch(self: *Worker) FetchResult;
-            fn steal(self: *Worker) ?Equation;
-            fn push(self: *Worker, eq: Equation) !void;
-            fn pushUrgent(self: *Worker, eq: Equation) !void;
-            fn pushLazy(self: *Worker, eq: Equation) !void;
-            fn complete(self: *Worker) void;
+            fn equationFetcher(self: *User) EquationFetcher;
+            fn fetch(self: *User) FetchResult;
+            fn steal(self: *User) ?Equation;
+            fn push(self: *User, eq: Equation) !void;
+            fn pushUrgent(self: *User, eq: Equation) !void;
+            fn pushLazy(self: *User, eq: Equation) !void;
+            fn completeEquation(self: *User) void;
         };
     };
 }
 ```
 
-Вложенный `Worker` реализует vtable. Общий массив представлений `Stealer` занимает O(N)
+Вложенный `User` реализует vtable. Общий массив представлений `Stealer` занимает O(N)
 памяти. У каждого воркера есть срез этого массива, собственный `Owner` и собственный
 селектор. Другие потоки не обращаются к его курсору или локальной статистике.
 
@@ -219,7 +233,7 @@ pub fn WorkStealingFetcher(comptime Deque: type, comptime Strategy: type) type {
 очередей. Во время поиска другой поток может опубликовать обычную или приоритетную работу.
 `lazy` разрешается после неудачного поиска, даже если другая редукция ещё выполняется.
 
-Порядок поиска принадлежит `Worker`. Селектор задаёт только порядок кандидатов на шаге 4.
+Порядок поиска принадлежит `User`. Селектор задаёт только порядок кандидатов на шаге 4.
 Отдельный интерфейс политики планирования стоит вводить при появлении второго существенно
 отличающегося алгоритма.
 
@@ -250,7 +264,7 @@ C, он первым возьмёт C, а другой поток может у�
 
 `StealResult.retry` означает конфликт при одной попытке кражи. В отличие от `.empty`, он
 не подтверждает пустоту дека. В первой реализации с мьютексом этот вариант можно не
-выдавать. Для будущего конкурентного алгоритма политику повторов определяет `Worker`.
+выдавать. Для будущего конкурентного алгоритма политику повторов определяет `User`.
 
 Первый дек инкапсулирует `std.Deque(T)` и свой мьютекс. Операция освобождает блокировку до
 возврата. Замена на Chase–Lev потребует отдельно решить вопросы роста буфера, времени
@@ -293,7 +307,7 @@ const WorkTracker = struct {
 зависит от доступа к внутренней блокировке дека.
 
 ```zig
-fn push(self: *Worker, eq: Equation) !void {
+fn push(self: *User, eq: Equation) !void {
     self.pool.tracker.reserve();
     errdefer self.pool.tracker.cancel();
     try self.local.push(eq);
@@ -406,7 +420,7 @@ src/shared_runtime/
   fetcher/
     three_deque.zig
     locked.zig                   вариант для сравнения
-    work_stealing.zig            включая Worker
+    work_stealing.zig            включая User
     shared_queues.zig
     work_tracker.zig
 ```
@@ -428,7 +442,7 @@ const ParallelFetcher = WorkStealingFetcher(
 
 ## 8. Порядок реализации и проверка
 
-1. **Selector.** Проверить пустое множество, один объект, диапазон индексов, полный обход
+1. **Selector.** Проверить пустое множество, один объект, адреса кандидатов, полный обход
    без повторов, продвижение после раннего успеха и воспроизводимость при заданном seed.
 2. **Deque.** Проверить порядок владельца и вора, гонку за последний элемент, несколько
    воров и отсутствие потерь или дубликатов. Один набор контрактных тестов пригодится
