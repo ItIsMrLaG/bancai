@@ -205,5 +205,6 @@ test {
         Memory,
         Types,
         @import("selection/selector.zig"),
+        @import("concurrent/mutex_deque.zig"),
     };
 }
