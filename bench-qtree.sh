@@ -62,9 +62,10 @@ for graph in "$@"; do
             # Only completed pairs imported from raw.csv have a Bancai log here.
             if [[ -f "$log-Bancai.log" ]]; then continue; fi
 
-            # One initial attempt and up to five retries of this Inpla measurement.
-            for attempt in {1..6}; do
-                echo "$graph  threads=$t  run=$run/10  Inpla  attempt=$attempt/6"
+            # Up to five attempts total for this Inpla measurement only.
+            for attempt in {1..5}; do
+                if (( attempt > 1 )); then sleep "$pause"; fi
+                echo "$graph  threads=$t  run=$run/10  Inpla  attempt=$attempt/5"
                 if (cd "$out/inpla" && timeout 15m "$deps/inpla/inpla" \
                     -t "$t" -Xms "$xms" -Xmt 0 -f "$graph.in") > "$log-Inpla.log" 2>&1; then
                     code=0
@@ -75,7 +76,6 @@ for graph in "$@"; do
                 mv "$log-Inpla.log" "$log-Inpla-failed-$attempt.log"
                 echo "Inpla exited $code. See $log-Inpla-failed-$attempt.log" >&2
                 case "$code" in 125|126|127|130|143) exit "$code" ;; esac
-                if (( attempt < 6 )); then sleep "$pause"; fi
             done
             if (( code != 0 )); then echo "Inpla failed after $attempt attempts, continuing" >&2; fi
             sleep "$pause"
