@@ -236,6 +236,7 @@ pub fn build(b: *std.Build) void {
 
     const options = b.addOptions();
     options.addOption(DebugPrintConfig, "debug_printing", debug_printing);
+    options.addOption(bool, "time_eval", b.option(bool, "time-eval", "Time each top-level equation without profiling") orelse false);
 
     addHeapOptions(b, options);
     addMultithreadingOptions(b, options, optimize);

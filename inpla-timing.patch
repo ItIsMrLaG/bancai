@@ -1,0 +1,50 @@
+diff --git a/src/config.h b/src/config.h
+index dcf2074..1bebb40 100644
+--- a/src/config.h
++++ b/src/config.h
+@@ -185,3 +185,3 @@
+
+-#define COUNT_INTERACTION  // Count the amount of interactions.
++//#define COUNT_INTERACTION  // Count the amount of interactions.
+
+diff --git a/src/inpla.y b/src/inpla.y
+index ecabafb..a4569e1 100644
+--- a/src/inpla.y
++++ b/src/inpla.y
+@@ -8,2 +8,3 @@
+ #include <sched.h>
++#include <time.h>
+
+@@ -9651,2 +9652,11 @@ static int CpuNum=1;
+ static pthread_cond_t ActiveThread_all_sleep = PTHREAD_COND_INITIALIZER;
++// Only accessed under Sleep_lock, including by the main thread.
++static unsigned long long last_idle_ns;
++
++static unsigned long long now_ns(void) {
++  struct timespec ts;
++  if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) abort();
++  return (unsigned long long)ts.tv_sec * 1000000000ULL + ts.tv_nsec;
++}
++
+ static pthread_t *Threads;
+@@ -9680,3 +9690,4 @@ void *tpool_thread(void *arg) {
+       SleepingThreadsNum++;
++      if (SleepingThreadsNum == MaxThreadsNum) last_idle_ns = now_ns();
+
+       if (SleepingThreadsNum == MaxThreadsNum) {
+@@ -9897,2 +9908,4 @@ int exec(Ast *at) {
++  // Generated code can wake a worker before the explicit broadcast.
++  const unsigned long long start_ns = now_ns();
+   exec_code(1, VMs[0], code);
+   free(code);
+@@ -9944,3 +9957,10 @@ int exec(Ast *at) {
++  // Exclude the main thread's polling sleeps after the workers finish.
++  pthread_mutex_lock(&Sleep_lock);
++  const unsigned long long end_ns = last_idle_ns;
++  if (end_ns < start_ns || SleepingThreadsNum != MaxThreadsNum) abort();
++  pthread_mutex_unlock(&Sleep_lock);
++  fprintf(stderr, "eval_ns=%llu\n", end_ns - start_ns);
++
+   time=stop_timer(&t);
+
+ #ifdef COUNT_INTERACTION

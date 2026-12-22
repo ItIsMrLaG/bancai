@@ -392,6 +392,12 @@ pub fn runProgram(self: *Self, program: AST.Program) !void {
             .use_stmt => |import_path| try self.useStmt(import_path),
             .rule => |rule| try self.ruleStmt(rule),
             .active_pair => |ap| {
+                // Include building the input terms, even for a binding with no reductions.
+                const start = if (BuildConfig.time_eval) std.Io.Clock.awake.now(self.runtime.io) else undefined;
+                defer if (BuildConfig.time_eval) {
+                    const end = std.Io.Clock.awake.now(self.runtime.io);
+                    std.debug.print("eval_ns={d}\n", .{start.durationTo(end).toNanoseconds()});
+                };
                 const interaction = try self.prepareActivePair(ap) orelse continue;
                 self.profiler.startInteraction(interaction);
                 try self.execActivePair(self.main_core.mode);
