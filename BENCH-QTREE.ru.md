@@ -125,6 +125,26 @@ docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/qtree-results:/results" \
 `docker save -o bancai-qtree.tar bancai-qtree` и загрузить на совместимой
 машине командой `docker load -i bancai-qtree.tar`. Результаты хранятся отдельно.
 
+### Отчёт о втором запуске на NIVA
+
+[Markdown](qtree-report/bancai-bfs.md) и [PDF](qtree-report/bancai-bfs.pdf)
+построены из `qtree-results/NIVA-20261222-bancai/raw.csv` внутри
+`qtree-results.zip`. Чтобы повторить проверку и сборку отчёта, из корня
+репозитория выполните `python3 -B qtree_report.py`. Нужны Python 3.11+,
+NumPy, SciPy, Matplotlib, Markdown, WeasyPrint, Pango и шрифты DejaVu.
+Скрипт читает архив напрямую и сверяет каждую строку с таймерами и
+независимо вычисленным вектором BFS.
+
+В [отчёте](qtree-report/bancai-bfs.md) по [методике СПбГУ](https://github.com/spbu-se/measurements)
+используются средние. В исходном `summary.csv` остаются медианы.
+В [statistics.csv](qtree-report/statistics.csv) для обеих метрик приведены
+выборочные стандартные отклонения, коэффициенты вариации и результаты
+тестов нормальности. Границы 95%-го доверительного интервала для среднего
+по Стьюденту указаны только там, где оба p-значения выше 0,05.
+При 10 повторах тесты нормальности стоит считать ориентировочными.
+Отдельно доступны [гистограммы](qtree-report/histograms.png) и
+[графики только для BFS](qtree-report/bfs.svg).
+
 ## Запуск без Docker на Ubuntu 24.04
 
 Положите [Zig 0.17.0](https://ziglang.org/download/) в `PATH`.
