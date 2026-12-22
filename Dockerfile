@@ -15,7 +15,7 @@ RUN set -eu; arch=$(uname -m); \
     curl -fsSL --retry 4 "https://ziglang.org/download/0.17.0/zig-$arch-linux-0.17.0.tar.xz" -o zig.tar.xz; \
     echo "$sha  zig.tar.xz" | sha256sum -c -; \
     mkdir /opt/zig; \
-    tar -xJf zig.tar.xz -C /opt/zig --strip-components=1; \
+    tar --no-same-owner -xJf zig.tar.xz -C /opt/zig --strip-components=1; \
     rm zig.tar.xz
 
 WORKDIR /src
