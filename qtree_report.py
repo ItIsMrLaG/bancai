@@ -153,15 +153,11 @@ def document(results):
             total = results[g, p, "total_s"]
             cells += [pm(total), pm(results[g, p, "bfs_s"]), f"{total['speedup']:.2f}".replace(".", ",")]
         table.append("| " + " | ".join(cells) + " |")
-    peak_cv = f"{max(r['cv_pct'] for r in results.values()):.2f}".replace(".", ",")
-    flagged = [f"{g} ({p} потоков)" for g, p in product(GRAPHS, THREADS)
-               if any(not results[g, p, m]["normality_pass"] for m in METRICS)]
-    passed = sum(bool(r["normality_pass"]) for r in results.values())
     source = f"""Bancai  /  QTreeBancai  ·  22 декабря 2026  ·  Серия 2
 
 # Параллельный BFS в Bancai
 
-**Стенд** · Intel Core i5-14600K, 14 ядер, 20 логических процессоров, 45 ГиБ ОЗУ, swap отключён.
+**Cтенд(niva)** · Intel Core i5-14600K, 14 ядер, 20 логических процессоров, 45 ГиБ ОЗУ, swap отключён.
 Контейнер Ubuntu 24.04, Zig 0.17.0, ReleaseFast. При нескольких потоках очереди и распределитель памяти используют work stealing. Размер блока — 64 элемента.
 
 **Задача** · Поиск в ширину от вершины 0 с вычислением расстояний (`bfs_level`). Графы [G57 и bcspwr10](https://github.com/danil-zaripov/QTreeBancai/tree/a654dc3df0601a094fc22ac0be5b1ceb5583f66d/experiments_bfs)
@@ -180,13 +176,6 @@ def document(results):
 {chr(10).join(table)}
 
 **Проверка** · Все 200 замеров совпали с таймерами в логах, векторы расстояний — с независимым BFS.
-Учтены все 10 повторов с паузой 1 с для каждой точки. [Методика СПбГУ](https://github.com/spbu-se/measurements/blob/3c3c3b7de1cc34146839a9e6feb076e09576c0d5/measurements_cheat_sheet.pdf) рекомендует более 20 повторов.
-Максимальный коэффициент вариации — {peak_cv} % при пороге 10 %.
-
-**Нормальность** · В {passed} из {len(results)} выборок оба теста (Шапиро — Уилка и Д’Агостино — Пирсона) дали p > 0,05.
-Исключения для обеих метрик — {" и ".join(flagged)}.
-
-**Данные** · `qtree-results.zip → qtree-results/{RUN}/raw.csv`
 """
     path = OUT / "bancai-bfs.md"
     path.write_text(source, encoding="utf-8")
