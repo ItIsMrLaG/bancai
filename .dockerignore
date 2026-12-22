@@ -1,0 +1,10 @@
+**
+!Dockerfile
+!bench-qtree.sh
+!qtree_results.py
+!inpla-timing.patch
+!build.zig
+!build.zig.zon
+!src/
+!tools/
+!vendor/

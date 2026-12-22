@@ -14,12 +14,19 @@ if (( $# == 0 )); then set -- G57 bcspwr10; fi
 [[ -x "$deps/inpla/inpla" ]] || { echo "Build $deps/inpla/inpla first"; exit 1; }
 grep -aq 'eval_ns=' "$deps/inpla/inpla" || { echo "Rebuild Inpla with inpla-timing.patch"; exit 1; }
 python3 -c 'import matplotlib'
-mkdir -p qtree-results
-out=$(mktemp -d "$PWD/qtree-results/$(date +%Y%m%d-%H%M%S)-ws$block-XXXX")
+results=${RESULTS_DIR:-"$PWD/qtree-results"}
+mkdir -p "$results"
+out=$(mktemp -d "$(realpath "$results")/$(date +%Y%m%d-%H%M%S)-ws$block-XXXX")
 echo "Results in $out"
 
-zig build --prefix "$out/build" -Doptimize=ReleaseFast -Dtime-eval=true \
-    -Dfetcher=work_stealing -Dmulti_heap=work_stealing -Dblock_size="$block"
+if [[ -n ${BANCAI_BIN_DIR:-} ]]; then
+    bancai="$BANCAI_BIN_DIR/bancai-$block"
+else
+    zig build --prefix "$out/build" -Doptimize=ReleaseFast -Dtime-eval=true \
+        -Dfetcher=work_stealing -Dmulti_heap=work_stealing -Dblock_size="$block"
+    bancai="$out/build/bin/bancai"
+fi
+[[ -x "$bancai" ]] || { echo "Missing executable: $bancai"; exit 1; }
 
 mkdir "$out/inpla" "$out/bancai" "$out/bancai/inputs" "$out/logs"
 cp -R "$deps/QTreeInpla/src" "$out/inpla/"
@@ -54,7 +61,7 @@ for graph in "$@"; do
             sleep "$pause"
 
             echo "$graph  threads=$t  run=$run/10  Bancai"
-            timeout 15m "$out/build/bin/bancai" \
+            timeout 15m "$bancai" \
                 -t "$t" -m "$heap" -f "$out/bancai/inputs/$graph.in" > "$log-Bancai.log" 2>&1
             python3 qtree_results.py "$out" "$graph" "$t" "$run" "$block"
             sleep "$pause"
