@@ -6,7 +6,7 @@ ulimit -s unlimited
 deps=$(realpath "${DEPS:-..}")   # QTreeInpla, QTreeBancai, inpla
 block=${BLOCK_SIZE:-64}
 pause=${PAUSE:-1}
-read -ra threads <<< "${THREADS:-1 2 4 8 16 20 22}"
+read -ra threads <<< "${THREADS:-1 2 4 6 8 12 14 16 20 22}"
 if (( $# == 0 )); then set -- G57 bcspwr10; fi
 
 [[ ${threads[0]} == 1 ]] || { echo "Start THREADS with 1"; exit 1; }
