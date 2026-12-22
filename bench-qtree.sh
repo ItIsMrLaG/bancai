@@ -31,7 +31,7 @@ fi
 mkdir "$out/inpla" "$out/bancai" "$out/bancai/inputs" "$out/logs"
 cp -R "$deps/QTreeInpla/src" "$out/inpla/"
 cp -R "$deps/QTreeBancai/src" "$out/bancai/"
-echo "graph,engine,threads,run,block_size,bfs_s,total_s" > "$out/raw.csv"
+echo "graph,engine,threads,run,block_size,bfs_s,total_s,status,attempts,exit_code" > "$out/raw.csv"
 
 for graph in "$@"; do
     # Print the vector after timing, so every run can be checked.
@@ -52,18 +52,38 @@ for graph in "$@"; do
         xms=22
     fi
 
+    if [[ -n ${RESUME_FROM:-} ]]; then
+        python3 qtree_results.py "$out" --resume "$results/$RESUME_FROM" "$graph" "$block" "${threads[@]}"
+    fi
+
     for run in {1..10}; do
         for t in "${threads[@]}"; do
             log="$out/logs/$graph-$t-$run"
-            echo "$graph  threads=$t  run=$run/10  Inpla"
-            (cd "$out/inpla" && timeout 15m "$deps/inpla/inpla" \
-                -t "$t" -Xms "$xms" -Xmt 0 -f "$graph.in") > "$log-Inpla.log" 2>&1
+            # Only completed pairs imported from raw.csv have a Bancai log here.
+            if [[ -f "$log-Bancai.log" ]]; then continue; fi
+
+            # One initial attempt and up to five retries of this Inpla measurement.
+            for attempt in {1..6}; do
+                echo "$graph  threads=$t  run=$run/10  Inpla  attempt=$attempt/6"
+                if (cd "$out/inpla" && timeout 15m "$deps/inpla/inpla" \
+                    -t "$t" -Xms "$xms" -Xmt 0 -f "$graph.in") > "$log-Inpla.log" 2>&1; then
+                    code=0
+                    break
+                else
+                    code=$?
+                fi
+                mv "$log-Inpla.log" "$log-Inpla-failed-$attempt.log"
+                echo "Inpla exited $code. See $log-Inpla-failed-$attempt.log" >&2
+                case "$code" in 125|126|127|130|143) exit "$code" ;; esac
+                if (( attempt < 6 )); then sleep "$pause"; fi
+            done
+            if (( code != 0 )); then echo "Inpla failed after $attempt attempts, continuing" >&2; fi
             sleep "$pause"
 
             echo "$graph  threads=$t  run=$run/10  Bancai"
             timeout 15m "$bancai" \
                 -t "$t" -m "$heap" -f "$out/bancai/inputs/$graph.in" > "$log-Bancai.log" 2>&1
-            python3 qtree_results.py "$out" "$graph" "$t" "$run" "$block"
+            python3 qtree_results.py "$out" "$graph" "$t" "$run" "$block" "$attempt" "$code"
             sleep "$pause"
         done
     done
